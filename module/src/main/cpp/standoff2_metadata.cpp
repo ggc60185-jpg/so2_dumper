@@ -5,6 +5,7 @@
 #include "log.h"
 #include "sha256.h"
 #include "standoff2_dump.h"
+#include "standoff2_profile.h"
 
 #include <array>
 #include <cerrno>
@@ -25,31 +26,11 @@
 namespace standoff2 {
 namespace {
 
-constexpr uint32_t kMetadataOffset = 0x1836360;
-constexpr uint32_t kMetadataVersion = 39;
 constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
 constexpr size_t kSectionCount = 31;
 constexpr size_t kHeaderSize = 8 + kSectionCount * 12;
-constexpr size_t kExpectedOutputSize = 23788108;
-constexpr uint64_t kExpectedLibunitySize = 183242048;
-constexpr char kExpectedLibunitySha256[] =
-        "2927ed2e4a8ca24632ae15e322f05d0566338a50b4b18af7aa14cb10b31dc7ed";
-constexpr char kExpectedMetadataSha256[] =
-        "4d7051dae8ef04b372473294983bc5d5e36b0f1d42d86bfd4b244ac5effb5e78";
-constexpr uint64_t kExpectedDumpSize = 41732992;
-constexpr char kExpectedDumpSha256[] =
-        "09289680f029878023a6aeed0b55a0a98b2a1cbc6f9bdc1047024eaf1ae32afb";
-constexpr uint32_t kExpectedStructuralAliases = 107506;
-constexpr char kModuleVersion[] = "v1.5.0";
+constexpr char kModuleVersion[] = "v1.6.0";
 constexpr uint64_t kMaxPreviousAliasMapSize = 64ULL * 1024ULL * 1024ULL;
-constexpr uint32_t kExpectedTypes = 32644;
-constexpr uint32_t kExpectedMethods = 194219;
-constexpr uint32_t kExpectedFields = 119744;
-constexpr uint32_t kExpectedProperties = 40662;
-constexpr uint32_t kExpectedEvents = 653;
-constexpr uint32_t kExpectedFieldDefaults = 29489;
-constexpr uint32_t kExpectedParameterDefaults = 4510;
-constexpr uint32_t kExpectedGenericConstraints = 2447;
 #if defined(SO2_DUMPER_HOST_TEST)
 constexpr uint32_t kRuntimeReadyAttempts = 2;
 #else
@@ -78,6 +59,10 @@ struct OutputPaths {
               aliases(files_dir + "deobfuscation-map.csv"),
               semantic_xrefs(files_dir + "semantic-xrefs.csv"),
               version_diff(files_dir + "version-diff.csv"),
+              event_di_graph(files_dir + "event-di-graph.csv"),
+              native_symbols(files_dir + "native-symbols.csv"),
+              ida_import(files_dir + "ida-import.py"),
+              ghidra_import(files_dir + "ghidra-import.py"),
               info(files_dir + "so2-dump-info.txt"),
               error(files_dir + "so2-dump-error.txt"),
               force(files_dir + "so2-force-redump") {
@@ -90,6 +75,10 @@ struct OutputPaths {
     std::string aliases;
     std::string semantic_xrefs;
     std::string version_diff;
+    std::string event_di_graph;
+    std::string native_symbols;
+    std::string ida_import;
+    std::string ghidra_import;
     std::string info;
     std::string error;
     std::string force;
@@ -118,6 +107,10 @@ void cleanup_temporary_outputs(const OutputPaths &paths) {
     remove_file(paths.aliases + ".tmp");
     remove_file(paths.semantic_xrefs + ".tmp");
     remove_file(paths.version_diff + ".tmp");
+    remove_file(paths.event_di_graph + ".tmp");
+    remove_file(paths.native_symbols + ".tmp");
+    remove_file(paths.ida_import + ".tmp");
+    remove_file(paths.ghidra_import + ".tmp");
     remove_file(paths.info + ".tmp");
     remove_file(paths.error + ".tmp");
 }
@@ -130,6 +123,10 @@ void cleanup_all_outputs(const OutputPaths &paths) {
     remove_file(paths.aliases);
     remove_file(paths.semantic_xrefs);
     remove_file(paths.version_diff);
+    remove_file(paths.event_di_graph);
+    remove_file(paths.native_symbols);
+    remove_file(paths.ida_import);
+    remove_file(paths.ghidra_import);
     remove_file(paths.info);
 }
 
@@ -283,31 +280,33 @@ bool recorded_hash_matches(const std::unordered_map<std::string, std::string> &v
            actual_hash == hash_value->second;
 }
 
-bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
+bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path,
+                          const VersionProfile &profile) {
     std::unordered_map<std::string, std::string> values;
     FileIdentity libunity{};
     if (!read_info(paths.info, values) ||
         !regular_file_identity(libunity_path, libunity) ||
-        libunity.size != kExpectedLibunitySize) {
+        libunity.size != profile.libunity_size) {
         return false;
     }
     if (!value_is(values, "project", "so2_dumper") ||
         !value_is(values, "module_version", kModuleVersion) ||
-        !value_is(values, "package", "com.axlebolt.standoff2") ||
-        !value_is(values, "game_version_name", "0.39.2") ||
-        !value_is(values, "game_version_code", "203897") ||
+        !value_is(values, "profile", profile.id) ||
+        !value_is(values, "package", profile.package_name) ||
+        !value_is(values, "game_version_name", profile.game_version_name) ||
+        !value_is(values, "game_version_code", profile.game_version_code) ||
         !value_is(values, "libunity", libunity_path) ||
-        !number_is(values, "libunity_size", kExpectedLibunitySize) ||
+        !number_is(values, "libunity_size", profile.libunity_size) ||
         !number_is(values, "libunity_device", libunity.device) ||
         !number_is(values, "libunity_inode", libunity.inode) ||
         !number_is(values, "libunity_mtime", libunity.modified) ||
-        !value_is(values, "libunity_sha256", kExpectedLibunitySha256) ||
+        !value_is(values, "libunity_sha256", profile.libunity_sha256) ||
         !value_is(values, "metadata", paths.metadata) ||
-        !number_is(values, "metadata_size", kExpectedOutputSize) ||
-        !value_is(values, "metadata_sha256", kExpectedMetadataSha256) ||
+        !number_is(values, "metadata_size", profile.rebuilt_metadata_size) ||
+        !value_is(values, "metadata_sha256", profile.rebuilt_metadata_sha256) ||
         !value_is(values, "dump_cs", paths.dump) ||
-        !number_is(values, "dump_cs_size", kExpectedDumpSize) ||
-        !value_is(values, "dump_cs_sha256", kExpectedDumpSha256) ||
+        !number_is(values, "dump_cs_size", profile.canonical_dump_size) ||
+        !value_is(values, "dump_cs_sha256", profile.canonical_dump_sha256) ||
         !value_is(values, "readable_dump", paths.readable_dump) ||
         !number_at_least(values, "readable_dump_size", 1) ||
         !value_is(values, "deobfuscation_map", paths.aliases) ||
@@ -318,17 +317,27 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
         !value_is(values, "version_diff", paths.version_diff) ||
         !number_at_least(values, "version_diff_size", 1) ||
         !number_at_least(values, "version_diff_rows", 0) ||
+        !value_is(values, "event_di_graph", paths.event_di_graph) ||
+        !number_at_least(values, "event_di_graph_size", 1) ||
+        !number_at_least(values, "event_di_edges", 1) ||
+        !value_is(values, "native_symbols", paths.native_symbols) ||
+        !number_at_least(values, "native_symbols_size", 1) ||
+        !number_at_least(values, "native_symbol_count", 1) ||
+        !value_is(values, "ida_import", paths.ida_import) ||
+        !number_at_least(values, "ida_import_size", 1) ||
+        !value_is(values, "ghidra_import", paths.ghidra_import) ||
+        !number_at_least(values, "ghidra_import_size", 1) ||
         !number_at_least(values, "previous_aliases", 0) ||
         !number_at_least(values, "migrated_aliases", 0) ||
-        !number_is(values, "structural_aliases", kExpectedStructuralAliases) ||
-        !number_is(values, "types", kExpectedTypes) ||
-        !number_is(values, "methods", kExpectedMethods) ||
-        !number_is(values, "fields", kExpectedFields) ||
-        !number_is(values, "properties", kExpectedProperties) ||
-        !number_is(values, "events", kExpectedEvents) ||
-        !number_is(values, "field_defaults", kExpectedFieldDefaults) ||
-        !number_is(values, "parameter_defaults", kExpectedParameterDefaults) ||
-        !number_is(values, "generic_constraints", kExpectedGenericConstraints) ||
+        !number_is(values, "structural_aliases", profile.counts.aliases) ||
+        !number_is(values, "types", profile.counts.type_definitions) ||
+        !number_is(values, "methods", profile.counts.methods) ||
+        !number_is(values, "fields", profile.counts.fields) ||
+        !number_is(values, "properties", profile.counts.properties) ||
+        !number_is(values, "events", profile.counts.events) ||
+        !number_is(values, "field_defaults", profile.counts.field_defaults) ||
+        !number_is(values, "parameter_defaults", profile.counts.parameter_defaults) ||
+        !number_is(values, "generic_constraints", profile.counts.generic_constraints) ||
         !value_is(values, "complete", "true")) {
         return false;
     }
@@ -341,7 +350,15 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
            recorded_hash_matches(values, "semantic_xrefs_size", "semantic_xrefs_sha256",
                                  paths.semantic_xrefs) &&
            recorded_hash_matches(values, "version_diff_size", "version_diff_sha256",
-                                 paths.version_diff);
+                                 paths.version_diff) &&
+           recorded_hash_matches(values, "event_di_graph_size", "event_di_graph_sha256",
+                                 paths.event_di_graph) &&
+           recorded_hash_matches(values, "native_symbols_size", "native_symbols_sha256",
+                                 paths.native_symbols) &&
+           recorded_hash_matches(values, "ida_import_size", "ida_import_sha256",
+                                 paths.ida_import) &&
+           recorded_hash_matches(values, "ghidra_import_size", "ghidra_import_sha256",
+                                 paths.ghidra_import);
 }
 
 uint16_t read_u16(const uint8_t *data, size_t offset) {
@@ -534,15 +551,16 @@ bool is_supported_build(const uint8_t *metadata) {
            read_u32(metadata + 0x01C59DC, 0) == 0x17000001;
 }
 
-bool rebuild(const uint8_t *libunity_base, std::vector<uint8_t> &output) {
-    const uint8_t *metadata = libunity_base + kMetadataOffset;
+bool rebuild(const uint8_t *libunity_base, const VersionProfile &profile,
+             std::vector<uint8_t> &output) {
+    const uint8_t *metadata = libunity_base + profile.metadata_offset;
     if (!is_supported_build(metadata)) {
         return false;
     }
 
     output.assign(kHeaderSize, 0);
     write_u32(output.data(), 0, kMetadataMagic);
-    write_u32(output.data(), 4, kMetadataVersion);
+    write_u32(output.data(), 4, profile.metadata_version);
 
     for (size_t index = 0; index < kSectionCount; ++index) {
         while ((output.size() & 3U) != 0) {
@@ -574,7 +592,7 @@ bool rebuild(const uint8_t *libunity_base, std::vector<uint8_t> &output) {
         write_u32(output.data(), header_offset + 8, section.count);
     }
 
-    return output.size() == kExpectedOutputSize;
+    return output.size() == profile.rebuilt_metadata_size;
 }
 
 } // namespace
@@ -589,7 +607,14 @@ bool dump_protected_metadata(const void *libunity_base,
     const OutputPaths paths(game_data_dir);
     cleanup_temporary_outputs(paths);
     const bool force_redump = access(paths.force.c_str(), F_OK) == 0;
-    const bool cache_valid = cached_outputs_valid(paths, libunity_path);
+    const VersionProfile *cached_profile = nullptr;
+    for (const VersionProfile &candidate : kSupportedProfiles) {
+        if (cached_outputs_valid(paths, libunity_path, candidate)) {
+            cached_profile = &candidate;
+            break;
+        }
+    }
+    const bool cache_valid = cached_profile != nullptr;
     if (force_redump) {
         LOGI("Force-redump marker detected; bypassing output cache");
     } else if (cache_valid) {
@@ -633,8 +658,8 @@ bool dump_protected_metadata(const void *libunity_base,
         LOGE("libunity changed while it was being fingerprinted");
         return fail("libunity_changed", "libunity changed while it was being fingerprinted");
     }
-    if (libunity_size != kExpectedLibunitySize ||
-        libunity_digest != kExpectedLibunitySha256) {
+    const VersionProfile *selected_profile = profile_for_libunity(libunity_size, libunity_digest);
+    if (!selected_profile) {
         LOGE("Unsupported libunity fingerprint: size=%llu sha256=%s",
              static_cast<unsigned long long>(libunity_size), libunity_digest.c_str());
         std::ostringstream message;
@@ -642,16 +667,18 @@ bool dump_protected_metadata(const void *libunity_base,
                 << " sha256=" << libunity_digest;
         return fail("unsupported_libunity", message.str());
     }
-    LOGI("Verified Standoff 2 0.39.2 libunity fingerprint");
+    const VersionProfile &profile = *selected_profile;
+    LOGI("Verified Standoff 2 %s profile %s", profile.game_version_name, profile.id);
 
     std::vector<uint8_t> metadata;
-    if (!rebuild(static_cast<const uint8_t *>(libunity_base), metadata)) {
-        LOGW("libunity does not match supported Standoff 2 Unity 6000.3.13f1_patched layout");
+    if (!rebuild(static_cast<const uint8_t *>(libunity_base), profile, metadata)) {
+        LOGW("libunity does not match profile %s protected metadata layout", profile.id);
         return fail("unsupported_metadata_layout",
                     "Protected metadata layout does not match the supported build");
     }
     const std::string metadata_digest = sha256(metadata.data(), metadata.size());
-    if (metadata.size() != kExpectedOutputSize || metadata_digest != kExpectedMetadataSha256) {
+    if (metadata.size() != profile.rebuilt_metadata_size ||
+        metadata_digest != profile.rebuilt_metadata_sha256) {
         LOGE("Rebuilt metadata fingerprint mismatch: size=%zu sha256=%s",
              metadata.size(), metadata_digest.c_str());
         std::ostringstream message;
@@ -663,7 +690,7 @@ bool dump_protected_metadata(const void *libunity_base,
     bool runtime_ready = false;
     uint32_t runtime_checks = 0;
     for (; runtime_checks < kRuntimeReadyAttempts; ++runtime_checks) {
-        if (validate_dump_runtime(libunity_base, metadata)) {
+        if (validate_dump_runtime(libunity_base, metadata, profile)) {
             runtime_ready = true;
             ++runtime_checks;
             break;
@@ -686,19 +713,24 @@ bool dump_protected_metadata(const void *libunity_base,
 
     DumpResult result{};
     if (!generate_dump_cs(libunity_base, metadata, libunity_path, game_data_dir,
-                          previous_alias_map, result)) {
+                          previous_alias_map, profile, result)) {
         LOGE("Failed generating %s", paths.dump.c_str());
         return fail("dump_generation_failed",
                     "Failed generating dump, aliases, semantic xrefs, or version diff");
     }
-    if (result.dump_size != kExpectedDumpSize ||
-        result.dump_sha256 != kExpectedDumpSha256 ||
+    if (result.dump_size != profile.canonical_dump_size ||
+        result.dump_sha256 != profile.canonical_dump_sha256 ||
         result.readable_dump_size == 0 || result.readable_dump_sha256.empty() ||
-        result.aliases != kExpectedStructuralAliases ||
+        result.aliases != profile.counts.aliases ||
         result.aliases_size == 0 || result.aliases_sha256.empty() ||
         result.semantic_xrefs == 0 || result.semantic_xrefs_size == 0 ||
         result.semantic_xrefs_sha256.empty() || result.version_diff_size == 0 ||
-        result.version_diff_sha256.empty()) {
+        result.version_diff_sha256.empty() || result.event_di_edges == 0 ||
+        result.event_di_graph_size == 0 || result.event_di_graph_sha256.empty() ||
+        result.native_symbols == 0 || result.native_symbols_size == 0 ||
+        result.native_symbols_sha256.empty() || result.ida_import_size == 0 ||
+        result.ida_import_sha256.empty() || result.ghidra_import_size == 0 ||
+        result.ghidra_import_sha256.empty()) {
         std::ostringstream message;
         message << "Generated output fingerprint mismatch: dump=" << result.dump_size << '/'
                 << result.dump_sha256 << " readable=" << result.readable_dump_size << '/'
@@ -706,7 +738,10 @@ bool dump_protected_metadata(const void *libunity_base,
                 << result.aliases_size << '/' << result.aliases_sha256 << " xrefs="
                 << result.semantic_xrefs << '/' << result.semantic_xrefs_size << '/'
                 << result.semantic_xrefs_sha256 << " diff=" << result.version_diff_rows << '/'
-                << result.version_diff_size << '/' << result.version_diff_sha256;
+                << result.version_diff_size << '/' << result.version_diff_sha256 << " graph="
+                << result.event_di_edges << '/' << result.event_di_graph_size << '/'
+                << result.event_di_graph_sha256 << " native=" << result.native_symbols << '/'
+                << result.native_symbols_size << '/' << result.native_symbols_sha256;
         LOGE("%s", message.str().c_str());
         return fail("output_fingerprint_mismatch", message.str());
     }
@@ -715,12 +750,13 @@ bool dump_protected_metadata(const void *libunity_base,
     info << "project=so2_dumper\n"
          << "module_version=" << kModuleVersion << "\n"
          << "author=kvuco\n"
-         << "package=com.axlebolt.standoff2\n"
-         << "game_version_name=0.39.2\n"
-         << "game_version_code=203897\n"
+         << "profile=" << profile.id << "\n"
+         << "package=" << profile.package_name << "\n"
+         << "game_version_name=" << profile.game_version_name << "\n"
+         << "game_version_code=" << profile.game_version_code << "\n"
          << "abi=arm64-v8a\n"
-         << "unity=6000.3.13f1_patched\n"
-         << "metadata_version=39\n"
+         << "unity=" << profile.unity_version << "\n"
+         << "metadata_version=" << profile.metadata_version << "\n"
          << "fingerprint=libunity-sha256:" << libunity_digest << "\n"
          << "address_mode=elf-relative\n"
          << "runtime_base=0x" << std::hex << std::uppercase
@@ -752,12 +788,29 @@ bool dump_protected_metadata(const void *libunity_base,
          << "version_diff_rows=" << result.version_diff_rows << "\n"
          << "version_diff_size=" << result.version_diff_size << "\n"
          << "version_diff_sha256=" << result.version_diff_sha256 << "\n"
+         << "event_di_graph=" << paths.event_di_graph << "\n"
+         << "event_di_edges=" << result.event_di_edges << "\n"
+         << "event_di_graph_size=" << result.event_di_graph_size << "\n"
+         << "event_di_graph_sha256=" << result.event_di_graph_sha256 << "\n"
+         << "native_symbols=" << paths.native_symbols << "\n"
+         << "native_symbol_count=" << result.native_symbols << "\n"
+         << "native_symbols_size=" << result.native_symbols_size << "\n"
+         << "native_symbols_sha256=" << result.native_symbols_sha256 << "\n"
+         << "ida_import=" << paths.ida_import << "\n"
+         << "ida_import_size=" << result.ida_import_size << "\n"
+         << "ida_import_sha256=" << result.ida_import_sha256 << "\n"
+         << "ghidra_import=" << paths.ghidra_import << "\n"
+         << "ghidra_import_size=" << result.ghidra_import_size << "\n"
+         << "ghidra_import_sha256=" << result.ghidra_import_sha256 << "\n"
          << "previous_aliases=" << result.previous_aliases << "\n"
          << "migrated_aliases=" << result.migrated_aliases << "\n"
          << "structural_aliases=" << result.aliases << "\n"
          << "obfuscation_pattern=15-uppercase-A-through-H-with-compiler-wrappers\n"
          << "alias_confidence=exact,inherited,semantic,structural,guess\n"
-         << "semantic_analysis=attributes,arm64-call-graph,string-xrefs,field-access\n"
+         << "semantic_analysis=attributes,arm64-direct-and-indirect-calls,virtual-dispatch,"
+            "string-xrefs,field-access,interprocedural,event-di\n"
+         << "confidence_score=0-100-with-evidence\n"
+         << "cross_version_matching=exact,fuzzy_unique,fuzzy_graph\n"
          << "structural_fingerprint=sha256-96\n"
          << "types=" << result.stats.types << "\n"
          << "methods=" << result.stats.methods << "\n"
@@ -779,10 +832,11 @@ bool dump_protected_metadata(const void *libunity_base,
     }
     remove_file(paths.error);
     LOGI("so2_dumper wrote verified outputs: metadata=%zu dump=%llu readable=%llu aliases=%u "
-         "xrefs=%u diff=%u",
+         "xrefs=%u diff=%u graph=%u native=%u",
          metadata.size(), static_cast<unsigned long long>(result.dump_size),
          static_cast<unsigned long long>(result.readable_dump_size), result.aliases,
-         result.semantic_xrefs, result.version_diff_rows);
+         result.semantic_xrefs, result.version_diff_rows, result.event_di_edges,
+         result.native_symbols);
     return true;
 }
 

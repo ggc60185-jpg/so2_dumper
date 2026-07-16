@@ -4,6 +4,7 @@
 
 #include "log.h"
 #include "sha256.h"
+#include "standoff2_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -34,40 +35,9 @@
 namespace standoff2 {
 namespace {
 
-constexpr uintptr_t kCodeRegistrationOffset = 0xA3290C0;
-constexpr uintptr_t kMetadataRegistrationOffset = 0xA329140;
-constexpr uintptr_t kProtectedMetadataOffset = 0x1836360;
-constexpr uintptr_t kProtectedTypeDefinitionsOffset = 0x0AEDCE4;
-constexpr uintptr_t kProtectedGenericParametersOffset = 0x169E028;
-constexpr uintptr_t kRuntimeImageSpan = 0x0C000000;
-constexpr uintptr_t kTextStartRva = 0x04C26380;
-constexpr uintptr_t kTextEndRva = 0x0A2D8AC8;
-constexpr uintptr_t kRodataStartRva = 0x0165AD00;
-constexpr uintptr_t kRodataEndRva = 0x035A6D20;
-constexpr uintptr_t kDataStartRva = 0x0A939CC0;
-constexpr uintptr_t kDataEndRva = 0x0AECC4F8;
-constexpr size_t kDataFileOffset = 0x0A92DCC0;
-constexpr size_t kExpectedLibunitySize = 183242048;
 constexpr size_t kMaxMethodScan = 0x4000;
 
-constexpr uint32_t kExpectedTypeCount = 94631;
-constexpr uint32_t kExpectedTypeDefinitionCount = 32644;
-constexpr uint32_t kExpectedMethodCount = 194219;
-constexpr uint32_t kExpectedFieldCount = 119744;
-constexpr uint32_t kExpectedPropertyCount = 40662;
-constexpr uint32_t kExpectedEventCount = 653;
-constexpr uint32_t kExpectedFieldDefaultCount = 29489;
-constexpr uint32_t kExpectedParameterDefaultCount = 4510;
-constexpr uint32_t kExpectedGenericConstraintCount = 2447;
-constexpr uint32_t kExpectedFieldOffsetCount = 32644;
-constexpr uint32_t kExpectedCodeGenModuleCount = 338;
-[[maybe_unused]] constexpr uint64_t kExpectedDumpSize = 41732992;
-[[maybe_unused]] constexpr char kExpectedDumpSha256[] =
-        "09289680f029878023a6aeed0b55a0a98b2a1cbc6f9bdc1047024eaf1ae32afb";
-[[maybe_unused]] constexpr uint32_t kExpectedStructuralAliasCount = 107506;
-
 constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
-constexpr uint32_t kMetadataVersion = 39;
 constexpr size_t kMetadataSectionCount = 31;
 
 enum MetadataSection : size_t {
@@ -111,10 +81,10 @@ struct Section {
 
 class MetadataView {
 public:
-    explicit MetadataView(const std::vector<uint8_t> &data) : data_(data) {
+    MetadataView(const std::vector<uint8_t> &data, uint32_t expected_version) : data_(data) {
         if (data_.size() < 8 + kMetadataSectionCount * 12 ||
             read_value<uint32_t>(data_.data()) != kMetadataMagic ||
-            read_value<uint32_t>(data_.data() + 4) != kMetadataVersion) {
+            read_value<uint32_t>(data_.data() + 4) != expected_version) {
             return;
         }
 
@@ -374,6 +344,8 @@ enum class AliasSource : uint8_t {
     Arm64CallGraph,
     Arm64StringXref,
     Arm64FieldAccess,
+    Interprocedural,
+    EventDiGraph,
     PreviousVersion,
 };
 
@@ -400,12 +372,53 @@ struct SemanticCandidate {
     AliasSource source = AliasSource::None;
 };
 
+struct AliasAssessment {
+    uint32_t score = 0;
+    uint32_t evidence_count = 0;
+    std::string evidence;
+};
+
+struct VirtualDispatchSite {
+    uint32_t type_index = 0;
+    uint32_t class_offset = 0;
+
+    bool operator<(const VirtualDispatchSite &other) const {
+        return type_index != other.type_index ? type_index < other.type_index
+                                              : class_offset < other.class_offset;
+    }
+
+    bool operator==(const VirtualDispatchSite &other) const {
+        return type_index == other.type_index && class_offset == other.class_offset;
+    }
+};
+
+struct EventDiEdge {
+    std::string relation;
+    uint32_t source_method = 0;
+    uint32_t callee_method = 0;
+    int32_t target_method = -1;
+    std::string subject;
+    std::string evidence;
+    uint32_t confidence_score = 0;
+};
+
 struct MethodAnalysis {
     std::vector<uint32_t> calls;
+    std::vector<uint32_t> indirect_calls;
+    std::vector<uint32_t> virtual_calls;
+    std::vector<uint32_t> callback_targets;
     std::vector<uint32_t> string_literals;
     std::vector<std::string> native_strings;
     std::vector<uint32_t> fields_read;
     std::vector<uint32_t> fields_written;
+    std::vector<VirtualDispatchSite> virtual_dispatches;
+    std::vector<uint32_t> propagated_calls;
+    std::vector<uint32_t> propagated_string_literals;
+    std::vector<std::string> propagated_native_strings;
+    std::vector<uint32_t> propagated_fields_read;
+    std::vector<uint32_t> propagated_fields_written;
+    uint32_t unresolved_indirect_calls = 0;
+    uint8_t interprocedural_depth = 0;
 };
 
 struct InstanceField {
@@ -417,11 +430,15 @@ enum class RegisterKind : uint8_t {
     Unknown,
     RuntimeAddress,
     ThisOffset,
+    ObjectInstance,
+    ObjectClass,
+    VirtualMethod,
 };
 
 struct RegisterState {
     RegisterKind kind = RegisterKind::Unknown;
     int64_t value = 0;
+    uint32_t type_index = std::numeric_limits<uint32_t>::max();
 };
 
 struct PreviousAlias {
@@ -430,19 +447,41 @@ struct PreviousAlias {
     std::string original;
     std::string alias;
     std::string confidence;
+    std::string source;
+    std::string structural_fingerprint;
+    std::string matching_fingerprint;
+    std::string neighborhood_fingerprint;
+    uint32_t confidence_score = 0;
+    std::string evidence;
     bool seen = false;
+};
+
+struct AliasMatchResult {
+    int32_t previous_index = -1;
+    std::string mode;
+    uint32_t similarity_score = 0;
+    std::string computed_alias;
+    bool symbol_moved = false;
+    bool migrated = false;
 };
 
 struct VersionDiffRow {
     std::string status;
+    std::string match_mode;
+    std::string similarity_score;
     std::string kind;
     std::string fingerprint;
+    std::string matching_fingerprint;
     std::string old_index;
     std::string new_index;
     std::string old_original;
     std::string new_original;
     std::string old_alias;
     std::string new_alias;
+    std::string old_confidence_score;
+    std::string new_confidence_score;
+    std::string old_evidence;
+    std::string new_evidence;
 };
 
 class ReadableMaps {
@@ -511,7 +550,7 @@ public:
         close();
     }
 
-    bool open(const char *path) {
+    bool open(const char *path, const VersionProfile &profile) {
         close();
         if (!path) {
             return false;
@@ -522,7 +561,7 @@ public:
         }
         struct stat status{};
         if (fstat(fd_, &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
-            static_cast<uint64_t>(status.st_size) != kExpectedLibunitySize) {
+            static_cast<uint64_t>(status.st_size) != profile.libunity_size) {
             close();
             return false;
         }
@@ -533,6 +572,7 @@ public:
             return false;
         }
         data_ = static_cast<const uint8_t *>(mapping);
+        profile_ = &profile;
         return true;
     }
 
@@ -541,10 +581,12 @@ public:
     }
 
     const uint8_t *data_at_rva(uintptr_t rva, size_t size) const {
-        if (rva < kDataStartRva || rva > kDataEndRva || size > kDataEndRva - rva) {
+        if (!profile_ || rva < profile_->data_start_rva || rva > profile_->data_end_rva ||
+            size > profile_->data_end_rva - rva) {
             return nullptr;
         }
-        return at(kDataFileOffset + static_cast<size_t>(rva - kDataStartRva), size);
+        return at(profile_->data_file_offset +
+                  static_cast<size_t>(rva - profile_->data_start_rva), size);
     }
 
 private:
@@ -558,11 +600,13 @@ private:
             fd_ = -1;
         }
         size_ = 0;
+        profile_ = nullptr;
     }
 
     int fd_ = -1;
     const uint8_t *data_ = nullptr;
     size_t size_ = 0;
+    const VersionProfile *profile_ = nullptr;
 };
 
 class HashingFileBuffer final : public std::streambuf {
@@ -739,12 +783,14 @@ private:
 class DumpGenerator {
 public:
     DumpGenerator(const void *libunity_base, const std::vector<uint8_t> &metadata,
-                  const char *libunity_path, std::string_view previous_alias_map, bool quiet)
+                  const char *libunity_path, std::string_view previous_alias_map,
+                  const VersionProfile &profile, bool quiet)
             : base_(reinterpret_cast<uintptr_t>(libunity_base)),
-              metadata_(metadata),
-              readable_maps_(base_, kRuntimeImageSpan),
+              metadata_(metadata, profile.metadata_version),
+              readable_maps_(base_, profile.runtime_image_span),
               libunity_path_(libunity_path ? libunity_path : ""),
               previous_alias_map_(previous_alias_map),
+              profile_(profile),
               quiet_(quiet) {
     }
 
@@ -758,7 +804,7 @@ public:
                 return false;
             }
         }
-        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+        for (uint32_t type_index = 0; type_index < profile_.counts.type_definitions; ++type_index) {
             TypeDefinition definition{};
             if (!read_type_definition(type_index, definition)) {
                 return false;
@@ -784,15 +830,32 @@ public:
 
     bool generate(const std::string &path, const std::string &readable_path,
                   const std::string &aliases_path, const std::string &xrefs_path,
-                  const std::string &version_diff_path, DumpResult &result) {
+                  const std::string &version_diff_path,
+                  const std::string &event_di_graph_path,
+                  const std::string &native_symbols_path,
+                  const std::string &ida_import_path,
+                  const std::string &ghidra_import_path,
+                  DumpResult &result) {
         if (!initialize()) {
             return false;
         }
-        if (!mapped_file_.open(libunity_path_.c_str())) {
+        if (!mapped_file_.open(libunity_path_.c_str(), profile_)) {
             LOGE("Cannot map verified libunity file %s", libunity_path_.c_str());
             return false;
         }
         load_previous_aliases();
+
+        const std::string temporary_event_di_graph_path = event_di_graph_path + ".tmp";
+        const std::string temporary_native_symbols_path = native_symbols_path + ".tmp";
+        const std::string temporary_ida_import_path = ida_import_path + ".tmp";
+        const std::string temporary_ghidra_import_path = ghidra_import_path + ".tmp";
+        const auto cleanup_analysis_exports = [&]() {
+            std::remove(temporary_event_di_graph_path.c_str());
+            std::remove(temporary_native_symbols_path.c_str());
+            std::remove(temporary_ida_import_path.c_str());
+            std::remove(temporary_ghidra_import_path.c_str());
+        };
+        cleanup_analysis_exports();
 
         const std::string temporary_path = path + ".tmp";
         std::remove(temporary_path.c_str());
@@ -832,11 +895,16 @@ public:
         std::remove(temporary_xrefs_path.c_str());
         std::remove(temporary_version_diff_path.c_str());
         if (!write_semantic_xrefs(temporary_xrefs_path, result) ||
-            !write_version_diff(temporary_version_diff_path, result)) {
+            !write_version_diff(temporary_version_diff_path, result) ||
+            !write_event_di_graph(temporary_event_di_graph_path, result) ||
+            !write_native_symbols(temporary_native_symbols_path, result) ||
+            !write_disassembler_imports(temporary_ida_import_path,
+                                        temporary_ghidra_import_path, result)) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
             std::remove(temporary_xrefs_path.c_str());
             std::remove(temporary_version_diff_path.c_str());
+            cleanup_analysis_exports();
             return false;
         }
 
@@ -848,6 +916,7 @@ public:
             std::remove(temporary_aliases_path.c_str());
             std::remove(temporary_xrefs_path.c_str());
             std::remove(temporary_version_diff_path.c_str());
+            cleanup_analysis_exports();
             LOGE("Cannot open %s", temporary_readable_path.c_str());
             return false;
         }
@@ -865,6 +934,7 @@ public:
             std::remove(temporary_readable_path.c_str());
             std::remove(temporary_xrefs_path.c_str());
             std::remove(temporary_version_diff_path.c_str());
+            cleanup_analysis_exports();
             LOGE("Failed while generating %s after %u types and %u methods",
                  readable_path.c_str(), written_types_, written_methods_);
             return false;
@@ -872,18 +942,24 @@ public:
         result.readable_dump_size = readable_size;
         result.readable_dump_sha256 = std::move(readable_digest);
 #if !defined(SO2_DUMPER_CAPTURE_OUTPUTS)
-        if (result.dump_size != kExpectedDumpSize ||
-            result.dump_sha256 != kExpectedDumpSha256 ||
+        if (result.dump_size != profile_.canonical_dump_size ||
+            result.dump_sha256 != profile_.canonical_dump_sha256 ||
             result.readable_dump_size == 0 || result.readable_dump_sha256.empty() ||
-            result.aliases != kExpectedStructuralAliasCount || result.aliases_size == 0 ||
+            result.aliases != profile_.counts.aliases || result.aliases_size == 0 ||
             result.aliases_sha256.empty() || result.semantic_xrefs == 0 ||
             result.semantic_xrefs_size == 0 || result.semantic_xrefs_sha256.empty() ||
-            result.version_diff_size == 0 || result.version_diff_sha256.empty()) {
+            result.version_diff_size == 0 || result.version_diff_sha256.empty() ||
+            result.event_di_edges == 0 || result.event_di_graph_size == 0 ||
+            result.event_di_graph_sha256.empty() || result.native_symbols == 0 ||
+            result.native_symbols_size == 0 || result.native_symbols_sha256.empty() ||
+            result.ida_import_size == 0 || result.ida_import_sha256.empty() ||
+            result.ghidra_import_size == 0 || result.ghidra_import_sha256.empty()) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
             std::remove(temporary_readable_path.c_str());
             std::remove(temporary_xrefs_path.c_str());
             std::remove(temporary_version_diff_path.c_str());
+            cleanup_analysis_exports();
             LOGE("Generated output fingerprints do not match the supported build");
             return false;
         }
@@ -894,7 +970,20 @@ public:
             std::remove(temporary_readable_path.c_str());
             std::remove(temporary_xrefs_path.c_str());
             std::remove(temporary_version_diff_path.c_str());
+            cleanup_analysis_exports();
             LOGE("Cannot move generated semantic xrefs to %s", xrefs_path.c_str());
+            return false;
+        }
+        if (std::rename(temporary_event_di_graph_path.c_str(), event_di_graph_path.c_str()) != 0 ||
+            std::rename(temporary_native_symbols_path.c_str(), native_symbols_path.c_str()) != 0 ||
+            std::rename(temporary_ida_import_path.c_str(), ida_import_path.c_str()) != 0 ||
+            std::rename(temporary_ghidra_import_path.c_str(), ghidra_import_path.c_str()) != 0) {
+            std::remove(temporary_path.c_str());
+            std::remove(temporary_aliases_path.c_str());
+            std::remove(temporary_readable_path.c_str());
+            std::remove(temporary_version_diff_path.c_str());
+            cleanup_analysis_exports();
+            LOGE("Cannot publish Event/DI or disassembler export artifacts");
             return false;
         }
         if (std::rename(temporary_version_diff_path.c_str(), version_diff_path.c_str()) != 0) {
@@ -931,6 +1020,8 @@ public:
              static_cast<unsigned long long>(result.readable_dump_size));
         LOGI("Generated semantic-xrefs.csv: %u rows; version-diff.csv: %u rows",
              result.semantic_xrefs, result.version_diff_rows);
+        LOGI("Generated event-di-graph.csv: %u rows; native-symbols.csv: %u rows",
+             result.event_di_edges, result.native_symbols);
         return true;
     }
 
@@ -972,7 +1063,7 @@ private:
     static constexpr uint16_t kGenericDefaultConstructor = 0x0010;
 
     bool write_contents(std::ostream &output, OutputMode mode) {
-        output << "// so2_dumper v1.5.0\n"
+        output << "// so2_dumper v1.6.0\n"
                << "// Address mode: ELF-relative (ASLR-independent)\n";
         if (mode == OutputMode::Readable) {
             output << "// Readable aliases are inferred; original names remain in dump.cs\n";
@@ -1048,39 +1139,39 @@ private:
     }
 
     bool counts_valid() const {
-        return written_types_ == kExpectedTypeDefinitionCount &&
-               written_methods_ == kExpectedMethodCount &&
-               written_fields_ == kExpectedFieldCount &&
-               written_properties_ == kExpectedPropertyCount &&
-               written_events_ == kExpectedEventCount &&
-               written_field_defaults_ == kExpectedFieldDefaultCount &&
-               written_parameter_defaults_ == kExpectedParameterDefaultCount &&
-               written_generic_constraints_ == kExpectedGenericConstraintCount;
+        return written_types_ == profile_.counts.type_definitions &&
+               written_methods_ == profile_.counts.methods &&
+               written_fields_ == profile_.counts.fields &&
+               written_properties_ == profile_.counts.properties &&
+               written_events_ == profile_.counts.events &&
+               written_field_defaults_ == profile_.counts.field_defaults &&
+               written_parameter_defaults_ == profile_.counts.parameter_defaults &&
+               written_generic_constraints_ == profile_.counts.generic_constraints;
     }
 
     bool address_valid(uintptr_t address, size_t size) const {
-        return address >= base_ && size <= kRuntimeImageSpan &&
-               address - base_ <= kRuntimeImageSpan - size &&
+        return address >= base_ && size <= profile_.runtime_image_span &&
+               address - base_ <= profile_.runtime_image_span - size &&
                readable_maps_.contains(address, size);
     }
 
     bool initialize() {
         if (sizeof(void *) != sizeof(uint64_t) || !base_ || !readable_maps_.valid() ||
             !metadata_.valid() ||
-            metadata_.count(kTypeDefinitions) != kExpectedTypeDefinitionCount ||
-            metadata_.count(kMethods) != kExpectedMethodCount ||
-            metadata_.count(kFields) != kExpectedFieldCount ||
-            metadata_.count(kProperties) != kExpectedPropertyCount ||
-            metadata_.count(kEvents) != kExpectedEventCount ||
-            metadata_.count(kImages) != kExpectedCodeGenModuleCount) {
+            metadata_.count(kTypeDefinitions) != profile_.counts.type_definitions ||
+            metadata_.count(kMethods) != profile_.counts.methods ||
+            metadata_.count(kFields) != profile_.counts.fields ||
+            metadata_.count(kProperties) != profile_.counts.properties ||
+            metadata_.count(kEvents) != profile_.counts.events ||
+            metadata_.count(kImages) != profile_.counts.codegen_modules) {
             if (!quiet_) {
                 LOGE("Unexpected metadata/runtime layout for dump.cs");
             }
             return false;
         }
 
-        const uintptr_t code_registration = base_ + kCodeRegistrationOffset;
-        const uintptr_t metadata_registration = base_ + kMetadataRegistrationOffset;
+        const uintptr_t code_registration = base_ + profile_.code_registration_offset;
+        const uintptr_t metadata_registration = base_ + profile_.metadata_registration_offset;
         if (!address_valid(code_registration, 16 * sizeof(uint64_t)) ||
             !address_valid(metadata_registration, 16 * sizeof(uint64_t))) {
             return false;
@@ -1100,9 +1191,9 @@ private:
         const uint32_t module_count = static_cast<uint32_t>(code[14]);
         const uintptr_t module_pointers = static_cast<uintptr_t>(code[8]);
 
-        if (type_count_ != kExpectedTypeCount ||
-            field_offset_count_ != kExpectedFieldOffsetCount ||
-            module_count != kExpectedCodeGenModuleCount ||
+        if (type_count_ != profile_.counts.runtime_types ||
+            field_offset_count_ != profile_.counts.field_offset_tables ||
+            module_count != profile_.counts.codegen_modules ||
             !address_valid(type_pointers_, static_cast<size_t>(type_count_) * sizeof(uint64_t)) ||
             !address_valid(field_offsets_, static_cast<size_t>(field_offset_count_) * sizeof(uint64_t)) ||
             !address_valid(module_pointers, static_cast<size_t>(module_count) * sizeof(uint64_t))) {
@@ -1148,7 +1239,7 @@ private:
             const uint64_t method_count = module[0];
             const uintptr_t method_pointers = static_cast<uintptr_t>(module[8]);
             const uintptr_t name_pointer = static_cast<uintptr_t>(module[12]);
-            if (method_count > kExpectedMethodCount ||
+            if (method_count > profile_.counts.methods ||
                 !address_valid(name_pointer, 1) ||
                 (method_count && !address_valid(method_pointers,
                                                 static_cast<size_t>(method_count) * sizeof(uint64_t)))) {
@@ -1163,7 +1254,7 @@ private:
             total_method_pointers += method_count;
         }
 
-        if (modules_.size() != module_count || total_method_pointers != kExpectedMethodCount) {
+        if (modules_.size() != module_count || total_method_pointers != profile_.counts.methods) {
             if (!quiet_) {
                 LOGE("Codegen validation failed: modules=%zu pointers=%llu",
                      modules_.size(), static_cast<unsigned long long>(total_method_pointers));
@@ -1573,14 +1664,14 @@ private:
 
     std::string type_definition_name(uintptr_t handle, bool nested, uint32_t depth,
                                      OutputMode mode) {
-        const uintptr_t start = base_ + kProtectedMetadataOffset + kProtectedTypeDefinitionsOffset;
+        const uintptr_t start = base_ + profile_.metadata_offset + profile_.protected_type_definitions_offset;
         if (handle < start || (handle - start) % 82 != 0) {
             failed_ = true;
             return "InvalidTypeDefinition";
         }
         const uint64_t index = (handle - start) / 82;
         TypeDefinition definition{};
-        if (index >= kExpectedTypeDefinitionCount || !read_type_definition(index, definition)) {
+        if (index >= profile_.counts.type_definitions || !read_type_definition(index, definition)) {
             failed_ = true;
             return "InvalidTypeDefinition";
         }
@@ -1609,7 +1700,7 @@ private:
     }
 
     std::string generic_parameter_name(uintptr_t handle, OutputMode mode) {
-        const uintptr_t start = base_ + kProtectedMetadataOffset + kProtectedGenericParametersOffset;
+        const uintptr_t start = base_ + profile_.metadata_offset + profile_.protected_generic_parameters_offset;
         if (handle < start || (handle - start) % 14 != 0) {
             failed_ = true;
             return "InvalidGenericParameter";
@@ -1728,13 +1819,13 @@ private:
     }
 
     bool enum_underlying_type(const RuntimeType &type, RuntimeType &underlying) {
-        const uintptr_t start = base_ + kProtectedMetadataOffset + kProtectedTypeDefinitionsOffset;
+        const uintptr_t start = base_ + profile_.metadata_offset + profile_.protected_type_definitions_offset;
         if (type.data < start || (type.data - start) % 82 != 0) {
             return false;
         }
         TypeDefinition definition{};
         const uint64_t index = (type.data - start) / 82;
-        if (index >= kExpectedTypeDefinitionCount ||
+        if (index >= profile_.counts.type_definitions ||
             !read_type_definition(static_cast<int64_t>(index), definition) ||
             !definition.is_enum()) {
             return false;
@@ -2035,8 +2126,124 @@ private:
             case AliasSource::Arm64CallGraph: return "arm64_call_graph";
             case AliasSource::Arm64StringXref: return "arm64_string_xref";
             case AliasSource::Arm64FieldAccess: return "arm64_field_access";
+            case AliasSource::Interprocedural: return "interprocedural";
+            case AliasSource::EventDiGraph: return "event_di_graph";
             case AliasSource::PreviousVersion: return "previous_version";
             default: return "none";
+        }
+    }
+
+    static uint32_t confidence_score(AliasConfidence confidence, AliasSource source) {
+        uint32_t score = 0;
+        switch (confidence) {
+            case AliasConfidence::Exact: score = 100; break;
+            case AliasConfidence::Inherited: score = 94; break;
+            case AliasConfidence::Semantic: score = 74; break;
+            case AliasConfidence::Structural: score = 52; break;
+            case AliasConfidence::Guess: score = 28; break;
+            default: break;
+        }
+        uint32_t source_score = 0;
+        switch (source) {
+            case AliasSource::ParameterPosition:
+            case AliasSource::GenericPosition: source_score = 100; break;
+            case AliasSource::SerializationAttribute: source_score = 98; break;
+            case AliasSource::StateMachineAttribute: source_score = 96; break;
+            case AliasSource::InterfaceVtable: source_score = 94; break;
+            case AliasSource::EventDiGraph: source_score = 90; break;
+            case AliasSource::Arm64StringXref: source_score = 84; break;
+            case AliasSource::Arm64CallGraph: source_score = 80; break;
+            case AliasSource::Arm64FieldAccess: source_score = 76; break;
+            case AliasSource::PreviousVersion: source_score = 72; break;
+            case AliasSource::CompilerGenerated: source_score = 70; break;
+            case AliasSource::Interprocedural: source_score = 68; break;
+            case AliasSource::MetadataIndex: source_score = 52; break;
+            case AliasSource::MetadataAccessor: source_score = 32; break;
+            default: break;
+        }
+        return std::max(score, source_score);
+    }
+
+    AliasAssessment assess_alias(std::string_view kind, uint32_t index,
+                                 AliasConfidence confidence, AliasSource source) const {
+        AliasAssessment assessment{confidence_score(confidence, source), 0, {}};
+        const auto add = [&assessment](std::string_view evidence, uint32_t bonus = 0) {
+            if (evidence.empty()) return;
+            if (!assessment.evidence.empty()) assessment.evidence += ';';
+            assessment.evidence += evidence;
+            ++assessment.evidence_count;
+            if (assessment.score < 100) {
+                assessment.score = std::min<uint32_t>(99, assessment.score + bonus);
+            }
+        };
+        add(source_name(source));
+        if (kind == "method" && index < method_analysis_.size()) {
+            const MethodAnalysis &analysis = method_analysis_[index];
+            if (!analysis.calls.empty()) add("direct_call_graph", 2);
+            if (!analysis.indirect_calls.empty()) add("resolved_blr", 5);
+            if (!analysis.virtual_calls.empty()) add("virtual_dispatch", 6);
+            if (!analysis.callback_targets.empty()) add("callback_reference", 4);
+            if (!analysis.string_literals.empty() || !analysis.native_strings.empty()) {
+                add("string_xref", 5);
+            }
+            if (!analysis.fields_read.empty() || !analysis.fields_written.empty()) {
+                add("field_data_flow", 4);
+            }
+            if (analysis.interprocedural_depth != 0) add("interprocedural_summary", 3);
+            if (index < method_graph_edge_counts_.size() && method_graph_edge_counts_[index]) {
+                add("event_di_edge", 7);
+            }
+            if (index < compiler_generated_methods_.size() &&
+                compiler_generated_methods_[index]) {
+                add("compiler_generated", 3);
+            }
+            if (index < method_caller_counts_.size() && method_caller_counts_[index]) {
+                add("caller_neighborhood", 2);
+            }
+        } else if (kind == "type" && index < profile_.counts.type_definitions) {
+            if (state_machine_links_[index].kind != StateMachineKind::None) {
+                add("state_machine_link", 5);
+            }
+            if (closure_source_methods_[index] >= 0) add("closure_link", 4);
+            if (compiler_generated_types_[index]) add("compiler_generated", 3);
+            if (!type_serialization_hints_[index].name.empty()) {
+                add("serialization_name", 5);
+            }
+            add("type_shape", 1);
+        } else if (kind == "field" && index < profile_.counts.fields) {
+            if (!field_serialization_hints_[index].name.empty()) {
+                add("serialization_name", 5);
+            }
+            if (index < field_read_reference_counts_.size() &&
+                field_read_reference_counts_[index]) {
+                add("field_read_xref", 3);
+            }
+            if (index < field_write_reference_counts_.size() &&
+                field_write_reference_counts_[index]) {
+                add("field_write_xref", 3);
+            }
+        } else if (kind == "property" && index < profile_.counts.properties &&
+                   !property_serialization_hints_[index].name.empty()) {
+            add("serialization_name", 5);
+        } else if (kind == "event" && index < profile_.counts.events &&
+                   !event_serialization_hints_[index].name.empty()) {
+            add("serialization_name", 5);
+        }
+        return assessment;
+    }
+
+    void store_alias_assessment(std::string_view kind, uint32_t index,
+                                const AliasAssessment &assessment) {
+        if (kind == "method" && index < method_assessments_.size()) {
+            method_assessments_[index] = assessment;
+        } else if (kind == "field" && index < field_assessments_.size()) {
+            field_assessments_[index] = assessment;
+        } else if (kind == "type" && index < type_assessments_.size()) {
+            type_assessments_[index] = assessment;
+        } else if (kind == "property" && index < property_assessments_.size()) {
+            property_assessments_[index] = assessment;
+        } else if (kind == "event" && index < event_assessments_.size()) {
+            event_assessments_[index] = assessment;
         }
     }
 
@@ -2188,12 +2395,15 @@ private:
     }
 
     void load_previous_aliases() {
-        previous_aliases_.clear();
+        previous_alias_rows_.clear();
+        previous_by_structural_.clear();
+        previous_by_matching_.clear();
         if (previous_alias_map_.empty() || previous_alias_map_.size() > 64U * 1024U * 1024U) {
             return;
         }
         size_t line_start = 0;
         size_t line_number = 0;
+        bool extended = false;
         std::vector<std::string> columns;
         while (line_start <= previous_alias_map_.size()) {
             const size_t newline = previous_alias_map_.find('\n', line_start);
@@ -2205,29 +2415,65 @@ private:
             const std::string_view line = previous_alias_map_.substr(
                     line_start, line_end - line_start);
             if (line_number == 0) {
-                if (line != "kind,index,image,owner,owner_alias,token,rva,original,alias,"
-                            "confidence,source,structural_fingerprint,details") {
-                    previous_aliases_.clear();
+                constexpr std::string_view legacy_header =
+                        "kind,index,image,owner,owner_alias,token,rva,original,alias,confidence,"
+                        "source,structural_fingerprint,details";
+                constexpr std::string_view extended_header =
+                        "kind,index,image,owner,owner_alias,token,rva,original,alias,confidence,"
+                        "source,structural_fingerprint,details,confidence_score,evidence_count,"
+                        "evidence,matching_fingerprint,neighborhood_fingerprint";
+                if (line == extended_header) {
+                    extended = true;
+                } else if (line != legacy_header) {
+                    previous_alias_rows_.clear();
                     return;
                 }
             } else if (!line.empty()) {
-                if (!parse_csv_line(line, columns) || columns.size() != 13 ||
+                if (!parse_csv_line(line, columns) ||
+                    columns.size() != (extended ? 18U : 13U) ||
                     !safe_identifier(columns[8]) || columns[11].size() != 28 ||
                     columns[11].substr(0, 4) != "so2:") {
-                    previous_aliases_.clear();
+                    previous_alias_rows_.clear();
+                    previous_by_structural_.clear();
+                    previous_by_matching_.clear();
                     return;
                 }
                 uint32_t index = 0;
                 if (!parse_uint32_text(columns[1], index)) {
-                    previous_aliases_.clear();
+                    previous_alias_rows_.clear();
+                    previous_by_structural_.clear();
+                    previous_by_matching_.clear();
                     return;
                 }
-                PreviousAlias previous{columns[0], index, columns[7], columns[8], columns[9],
-                                       false};
-                if (!previous_aliases_.emplace(columns[11], std::move(previous)).second ||
-                    previous_aliases_.size() > 250000) {
-                    previous_aliases_.clear();
+                uint32_t score = 0;
+                if (extended && (!parse_uint32_text(columns[13], score) || score > 100 ||
+                                 (!columns[16].empty() &&
+                                  (columns[16].size() != 28 ||
+                                   columns[16].substr(0, 4) != "so2:")) ||
+                                 (!columns[17].empty() &&
+                                  (columns[17].size() != 28 ||
+                                   columns[17].substr(0, 4) != "so2:")))) {
+                    previous_alias_rows_.clear();
+                    previous_by_structural_.clear();
+                    previous_by_matching_.clear();
                     return;
+                }
+                PreviousAlias previous{
+                        columns[0], index, columns[7], columns[8], columns[9], columns[10],
+                        columns[11], extended ? columns[16] : std::string(),
+                        extended ? columns[17] : std::string(), score,
+                        extended ? columns[15] : std::string(), false};
+                const size_t row = previous_alias_rows_.size();
+                previous_alias_rows_.push_back(std::move(previous));
+                if (!previous_by_structural_.emplace(columns[11], row).second ||
+                    previous_alias_rows_.size() > 250000) {
+                    previous_alias_rows_.clear();
+                    previous_by_structural_.clear();
+                    previous_by_matching_.clear();
+                    return;
+                }
+                if (extended && !columns[16].empty()) {
+                    previous_by_matching_[columns[0] + '|' + columns[16]].push_back(row);
                 }
             }
             ++line_number;
@@ -2244,47 +2490,130 @@ private:
                confidence == AliasConfidence::Semantic;
     }
 
+    AliasMatchResult previous_alias_match(std::string_view kind, std::string_view original,
+                                          const std::string &fingerprint,
+                                          const std::string &matching_fingerprint,
+                                          const std::string &neighborhood_fingerprint) {
+        AliasMatchResult result{};
+        const auto exact = previous_by_structural_.find(fingerprint);
+        if (exact != previous_by_structural_.end() &&
+            exact->second < previous_alias_rows_.size() &&
+            !previous_alias_rows_[exact->second].seen) {
+            result.previous_index = static_cast<int32_t>(exact->second);
+            result.mode = "exact";
+            result.similarity_score = 100;
+            return result;
+        }
+        const auto candidates = previous_by_matching_.find(
+                std::string(kind) + '|' + matching_fingerprint);
+        if (matching_fingerprint.empty() || candidates == previous_by_matching_.end()) {
+            return result;
+        }
+        uint32_t best_score = 0;
+        uint32_t second_score = 0;
+        int32_t best = -1;
+        uint32_t available = 0;
+        for (const size_t candidate_index : candidates->second) {
+            if (candidate_index >= previous_alias_rows_.size()) continue;
+            const PreviousAlias &candidate = previous_alias_rows_[candidate_index];
+            if (candidate.seen || candidate.kind != kind) continue;
+            ++available;
+            uint32_t score = 72;
+            if (!neighborhood_fingerprint.empty() &&
+                candidate.neighborhood_fingerprint == neighborhood_fingerprint) {
+                score += 22;
+            }
+            if (candidate.original == original) score += 5;
+            score = std::min<uint32_t>(99, score);
+            if (score > best_score) {
+                second_score = best_score;
+                best_score = score;
+                best = static_cast<int32_t>(candidate_index);
+            } else if (score > second_score) {
+                second_score = score;
+            }
+        }
+        const bool unique = available == 1;
+        if (best >= 0 && ((unique && best_score >= 72) ||
+                          (best_score >= 85 && best_score >= second_score + 8))) {
+            result.previous_index = best;
+            result.mode = unique ? "fuzzy_unique" : "fuzzy_graph";
+            result.similarity_score = best_score;
+        }
+        return result;
+    }
+
     std::string apply_previous_alias(std::string_view kind, uint32_t index,
                                      std::string_view original, std::string candidate,
                                      AliasConfidence &confidence, AliasSource &source,
-                                     const std::string &fingerprint) {
-        const auto found = previous_aliases_.find(fingerprint);
-        if (found == previous_aliases_.end()) {
-            if (!previous_aliases_.empty()) {
-                version_diff_rows_.push_back({"added", std::string(kind), fingerprint, "-1",
-                                              std::to_string(index), "", std::string(original),
-                                              "", candidate});
-            }
+                                     const std::string &fingerprint,
+                                     const std::string &matching_fingerprint,
+                                     const std::string &neighborhood_fingerprint,
+                                     AliasMatchResult &match) {
+        match = previous_alias_match(kind, original, fingerprint, matching_fingerprint,
+                                     neighborhood_fingerprint);
+        match.computed_alias = candidate;
+        if (match.previous_index < 0) {
             return candidate;
         }
-        PreviousAlias &previous = found->second;
+        PreviousAlias &previous = previous_alias_rows_[
+                static_cast<size_t>(match.previous_index)];
         previous.seen = true;
-        const std::string computed = candidate;
-        const bool symbol_moved = previous.index != index || previous.original != original;
-        if (symbol_moved && previous.kind == kind && previous.alias != candidate &&
+        match.symbol_moved = previous.index != index || previous.original != original ||
+                             match.mode != "exact";
+        if (match.symbol_moved && previous.kind == kind && previous.alias != candidate &&
             safe_identifier(previous.alias) && !semantic_confidence(confidence)) {
             candidate = previous.alias;
             confidence = AliasConfidence::Semantic;
             source = AliasSource::PreviousVersion;
+            match.migrated = true;
             ++migrated_aliases_;
         }
+        return candidate;
+    }
+
+    void record_version_diff(std::string_view kind, uint32_t index,
+                             std::string_view original, std::string_view alias,
+                             const std::string &fingerprint,
+                             const std::string &matching_fingerprint,
+                             const AliasAssessment &assessment,
+                             const AliasMatchResult &match) {
+        if (match.previous_index < 0) {
+            if (!previous_alias_rows_.empty()) {
+                version_diff_rows_.push_back({
+                        "added", "none", "0", std::string(kind), fingerprint,
+                        matching_fingerprint, "-1", std::to_string(index), "",
+                        std::string(original), "", std::string(alias), "0",
+                        std::to_string(assessment.score), "", assessment.evidence});
+            }
+            return;
+        }
+        const PreviousAlias &previous = previous_alias_rows_[
+                static_cast<size_t>(match.previous_index)];
         std::string status;
-        if (symbol_moved) {
-            status = computed != candidate
+        if (match.symbol_moved) {
+            status = match.migrated
                      ? "moved_alias_migrated"
-                     : (previous.alias == candidate ? "moved" : "moved_alias_changed");
-        } else if (previous.alias != candidate) {
+                     : (previous.alias == alias ? "moved" : "moved_alias_changed");
+        } else if (previous.alias != alias) {
             status = "alias_changed";
-        } else if (computed != candidate) {
+        } else if (match.migrated) {
             status = "alias_migrated";
+        } else if (previous.confidence_score != 0 &&
+                   (previous.confidence_score != assessment.score ||
+                    previous.evidence != assessment.evidence)) {
+            status = "evidence_changed";
         }
         if (!status.empty()) {
-            version_diff_rows_.push_back({status, std::string(kind), fingerprint,
-                                          std::to_string(previous.index),
-                                          std::to_string(index), previous.original,
-                                          std::string(original), previous.alias, candidate});
+            version_diff_rows_.push_back({
+                    status, match.mode, std::to_string(match.similarity_score),
+                    std::string(kind), fingerprint, matching_fingerprint,
+                    std::to_string(previous.index), std::to_string(index), previous.original,
+                    std::string(original), previous.alias, std::string(alias),
+                    std::to_string(previous.confidence_score),
+                    std::to_string(assessment.score), previous.evidence,
+                    assessment.evidence});
         }
-        return candidate;
     }
 
     static std::string inherited_member_alias(std::string_view inherited_name, uint32_t index) {
@@ -2301,6 +2630,29 @@ private:
         return {};
     }
 
+    static std::string stable_matching_descriptor(std::string_view descriptor) {
+        std::string result;
+        size_t start = 0;
+        while (start <= descriptor.size()) {
+            const size_t separator = descriptor.find('|', start);
+            const size_t end = separator == std::string_view::npos
+                               ? descriptor.size() : separator;
+            const std::string_view component = descriptor.substr(start, end - start);
+            const bool volatile_component =
+                    component.starts_with("local=") || component.starts_with("ordinal=") ||
+                    component.starts_with("shape_ordinal=") ||
+                    component.starts_with("global_index=") ||
+                    component.starts_with("rva=");
+            if (!volatile_component && !component.empty()) {
+                if (!result.empty()) result += '|';
+                result += normalized_structure_name(component);
+            }
+            if (separator == std::string_view::npos) break;
+            start = separator + 1;
+        }
+        return result;
+    }
+
     std::string write_alias_row(std::ostream &output, std::string_view kind, uint32_t index,
                                 std::string_view image, std::string_view owner,
                                 std::string_view owner_alias, uint32_t token,
@@ -2308,7 +2660,9 @@ private:
                                 std::string alias, std::string_view details,
                                 AliasConfidence confidence = AliasConfidence::Structural,
                                 AliasSource source = AliasSource::MetadataIndex,
-                                std::string_view descriptor = {}) {
+                                std::string_view descriptor = {},
+                                std::string_view matching_descriptor = {},
+                                std::string_view neighborhood_descriptor = {}) {
         std::string default_descriptor;
         if (descriptor.empty()) {
             default_descriptor = std::string(kind) + '|' + std::string(image) + '|' +
@@ -2316,8 +2670,23 @@ private:
             descriptor = default_descriptor;
         }
         const std::string fingerprint = structural_fingerprint(descriptor);
+        std::string default_matching_descriptor;
+        if (matching_descriptor.empty()) {
+            default_matching_descriptor = stable_matching_descriptor(descriptor);
+            matching_descriptor = default_matching_descriptor;
+        }
+        const std::string matching_fingerprint = structural_fingerprint(matching_descriptor);
+        if (neighborhood_descriptor.empty()) neighborhood_descriptor = matching_descriptor;
+        const std::string neighborhood_fingerprint =
+                structural_fingerprint(neighborhood_descriptor);
+        AliasMatchResult match{};
         alias = apply_previous_alias(kind, index, original, std::move(alias), confidence, source,
-                                     fingerprint);
+                                     fingerprint, matching_fingerprint,
+                                     neighborhood_fingerprint, match);
+        const AliasAssessment assessment = assess_alias(kind, index, confidence, source);
+        store_alias_assessment(kind, index, assessment);
+        record_version_diff(kind, index, original, alias, fingerprint, matching_fingerprint,
+                            assessment, match);
         output << csv_escape(kind) << ',' << index << ',' << csv_escape(image) << ','
                << csv_escape(owner) << ',' << csv_escape(owner_alias) << ','
                << csv_escape(hex_value(token)) << ',' << csv_escape(rva) << ','
@@ -2325,7 +2694,10 @@ private:
                << csv_escape(confidence_name(confidence)) << ','
                << csv_escape(source_name(source)) << ','
                << csv_escape(fingerprint) << ','
-               << csv_escape(details) << '\n';
+               << csv_escape(details) << ',' << assessment.score << ','
+               << assessment.evidence_count << ',' << csv_escape(assessment.evidence) << ','
+               << csv_escape(matching_fingerprint) << ','
+               << csv_escape(neighborhood_fingerprint) << '\n';
         return alias;
     }
 
@@ -2349,7 +2721,7 @@ private:
 
     std::string definition_full_name(uint32_t type_index) const {
         TypeDefinition definition{};
-        if (type_index >= kExpectedTypeDefinitionCount ||
+        if (type_index >= profile_.counts.type_definitions ||
             !read_type_definition(type_index, definition)) {
             return {};
         }
@@ -2533,11 +2905,11 @@ private:
         std::unordered_map<uint64_t, uint32_t> fields_by_token;
         std::unordered_map<uint64_t, uint32_t> properties_by_token;
         std::unordered_map<uint64_t, uint32_t> events_by_token;
-        types_by_token.reserve(kExpectedTypeDefinitionCount * 2);
-        methods_by_token.reserve(kExpectedMethodCount * 2);
-        fields_by_token.reserve(kExpectedFieldCount * 2);
-        properties_by_token.reserve(kExpectedPropertyCount * 2);
-        events_by_token.reserve(kExpectedEventCount * 2);
+        types_by_token.reserve(profile_.counts.type_definitions * 2);
+        methods_by_token.reserve(profile_.counts.methods * 2);
+        fields_by_token.reserve(profile_.counts.fields * 2);
+        properties_by_token.reserve(profile_.counts.properties * 2);
+        events_by_token.reserve(profile_.counts.events * 2);
 
         for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
             ImageDefinition image{};
@@ -2623,9 +2995,9 @@ private:
                 }
                 for (const uint32_t constructor_index : constructors) {
                     MethodDefinition constructor{};
-                    if (constructor_index >= kExpectedMethodCount ||
+                    if (constructor_index >= profile_.counts.methods ||
                         !read_method(constructor_index, constructor) ||
-                        constructor.declaring_type >= kExpectedTypeDefinitionCount) {
+                        constructor.declaring_type >= profile_.counts.type_definitions) {
                         break;
                     }
                     const std::string attribute = definition_full_name(constructor.declaring_type);
@@ -2717,7 +3089,7 @@ private:
             }
         }
 
-        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+        for (uint32_t type_index = 0; type_index < profile_.counts.type_definitions; ++type_index) {
             TypeDefinition definition{};
             if (!read_type_definition(type_index, definition)) return false;
             for (uint32_t local = 0; local < definition.property_count; ++local) {
@@ -2762,7 +3134,7 @@ private:
     }
 
     std::string native_string_at_rva(uintptr_t rva) const {
-        if (rva < kRodataStartRva || rva >= kRodataEndRva ||
+        if (rva < profile_.rodata_start_rva || rva >= profile_.rodata_end_rva ||
             !address_valid(base_ + rva, 1)) {
             return {};
         }
@@ -2784,7 +3156,7 @@ private:
 
     int32_t resolve_instance_field(uint32_t type_index, int32_t offset) const {
         std::unordered_set<uint32_t> visited;
-        while (type_index < kExpectedTypeDefinitionCount && visited.insert(type_index).second) {
+        while (type_index < profile_.counts.type_definitions && visited.insert(type_index).second) {
             for (const InstanceField &field : own_instance_fields_[type_index]) {
                 if (field.offset == offset) {
                     return static_cast<int32_t>(field.index);
@@ -2806,19 +3178,83 @@ private:
         return -1;
     }
 
+    void append_register_methods(const RegisterState &state,
+                                 std::vector<uint32_t> &methods) const {
+        if (state.kind != RegisterKind::RuntimeAddress || state.value < 0 ||
+            static_cast<uint64_t>(state.value) >= profile_.runtime_image_span) {
+            return;
+        }
+        const auto found = methods_by_pointer_.find(
+                base_ + static_cast<uintptr_t>(state.value));
+        if (found != methods_by_pointer_.end()) {
+            methods.insert(methods.end(), found->second.begin(), found->second.end());
+        }
+    }
+
+    void capture_callback_arguments(const std::array<RegisterState, 32> &registers,
+                                    std::vector<uint32_t> &callbacks,
+                                    uint32_t excluded_register = 31) const {
+        for (uint32_t reg = 0; reg < 8; ++reg) {
+            if (reg != excluded_register) {
+                append_register_methods(registers[reg], callbacks);
+            }
+        }
+    }
+
     void handle_memory_access(uint32_t owner_type, const RegisterState &base_register,
                               int64_t offset, bool load, uint32_t destination,
                               size_t size, bool simd, std::array<RegisterState, 32> &registers,
                               MethodAnalysis &analysis) {
-        if (base_register.kind == RegisterKind::ThisOffset) {
+        if ((base_register.kind == RegisterKind::ThisOffset ||
+             base_register.kind == RegisterKind::ObjectInstance) &&
+            load && !simd && size == sizeof(uint64_t) && offset == 0 &&
+            base_register.value == 0 && destination < registers.size()) {
+            const uint32_t object_type =
+                    base_register.type_index < profile_.counts.type_definitions
+                    ? base_register.type_index : owner_type;
+            registers[destination] = {RegisterKind::ObjectClass, 0, object_type};
+            return;
+        }
+        if (base_register.kind == RegisterKind::ObjectClass && load && !simd &&
+            size == sizeof(uint64_t) && offset >= 0 && destination < registers.size()) {
+            registers[destination] = {
+                    RegisterKind::VirtualMethod,
+                    base_register.value + offset,
+                    base_register.type_index,
+            };
+            return;
+        }
+        if (base_register.kind == RegisterKind::ThisOffset ||
+            base_register.kind == RegisterKind::ObjectInstance) {
             const int64_t field_offset_value = base_register.value + offset;
+            const uint32_t object_type =
+                    base_register.type_index < profile_.counts.type_definitions
+                    ? base_register.type_index : owner_type;
             if (field_offset_value >= std::numeric_limits<int32_t>::min() &&
                 field_offset_value <= std::numeric_limits<int32_t>::max()) {
                 const int32_t field = resolve_instance_field(
-                        owner_type, static_cast<int32_t>(field_offset_value));
+                        object_type, static_cast<int32_t>(field_offset_value));
                 if (field >= 0) {
                     (load ? analysis.fields_read : analysis.fields_written)
                             .push_back(static_cast<uint32_t>(field));
+                    if (load && !simd && size == sizeof(uint64_t) &&
+                        destination < registers.size()) {
+                        FieldDefinition definition{};
+                        if (read_field(field, definition) && definition.type_index >= 0 &&
+                            static_cast<uint32_t>(definition.type_index) <
+                                    definition_by_runtime_type_.size()) {
+                            const int32_t field_type = definition_by_runtime_type_[
+                                    static_cast<uint32_t>(definition.type_index)];
+                            if (field_type >= 0) {
+                                registers[destination] = {
+                                        RegisterKind::ObjectInstance,
+                                        0,
+                                        static_cast<uint32_t>(field_type),
+                                };
+                                return;
+                            }
+                        }
+                    }
                 }
             }
             if (load && !simd && destination < registers.size()) {
@@ -2834,7 +3270,7 @@ private:
         }
         const int64_t address_value = base_register.value + offset;
         if (address_value < 0 ||
-            static_cast<uint64_t>(address_value) >= kRuntimeImageSpan) {
+            static_cast<uint64_t>(address_value) >= profile_.runtime_image_span) {
             if (load && !simd && destination < registers.size()) registers[destination] = {};
             return;
         }
@@ -2847,11 +3283,13 @@ private:
             if (address_valid(base_ + rva, sizeof(uint64_t))) {
                 const uintptr_t loaded = read_value<uint64_t>(
                         reinterpret_cast<const void *>(base_ + rva));
-                if (loaded >= base_ && loaded - base_ < kRuntimeImageSpan) {
+                if (loaded >= base_ && loaded - base_ < profile_.runtime_image_span) {
                     registers[destination] = {
                             RegisterKind::RuntimeAddress,
                             static_cast<int64_t>(loaded - base_),
                     };
+                    append_register_methods(registers[destination],
+                                            analysis.callback_targets);
                     return;
                 }
             }
@@ -2863,15 +3301,15 @@ private:
 
     void analyze_method_arm64(uint32_t method_index, uintptr_t pointer, uintptr_t end,
                               const MethodDefinition &method, MethodAnalysis &analysis) {
-        if (!pointer || pointer < base_ + kTextStartRva || pointer >= base_ + kTextEndRva ||
+        if (!pointer || pointer < base_ + profile_.text_start_rva || pointer >= base_ + profile_.text_end_rva ||
             end <= pointer) {
             return;
         }
         std::array<RegisterState, 32> registers{};
-        if ((method.flags & kStatic) == 0) {
-            registers[0] = {RegisterKind::ThisOffset, 0};
-        }
         const uint32_t owner_type = method.declaring_type;
+        if ((method.flags & kStatic) == 0) {
+            registers[0] = {RegisterKind::ThisOffset, 0, owner_type};
+        }
         for (uintptr_t pc = pointer; pc + sizeof(uint32_t) <= end; pc += sizeof(uint32_t)) {
             if (!address_valid(pc, sizeof(uint32_t))) {
                 break;
@@ -2890,7 +3328,35 @@ private:
                     analysis.calls.insert(analysis.calls.end(), found->second.begin(),
                                           found->second.end());
                 }
+                capture_callback_arguments(registers, analysis.callback_targets);
                 for (uint32_t reg = 0; reg <= 18; ++reg) registers[reg] = {};
+                continue;
+            }
+            if ((instruction & 0xFFFFFC1FU) == 0xD63F0000U ||
+                (instruction & 0xFFFFFC1FU) == 0xD61F0000U) {
+                const uint32_t source = (instruction >> 5U) & 31U;
+                const RegisterState target = registers[source];
+                const size_t previous_count = analysis.calls.size();
+                append_register_methods(target, analysis.calls);
+                if (analysis.calls.size() != previous_count) {
+                    analysis.indirect_calls.insert(
+                            analysis.indirect_calls.end(),
+                            analysis.calls.begin() + static_cast<std::ptrdiff_t>(previous_count),
+                            analysis.calls.end());
+                } else if (target.kind == RegisterKind::VirtualMethod &&
+                           target.type_index < profile_.counts.type_definitions &&
+                           target.value >= 0 &&
+                           static_cast<uint64_t>(target.value) <=
+                                   std::numeric_limits<uint32_t>::max()) {
+                    analysis.virtual_dispatches.push_back({
+                            target.type_index,
+                            static_cast<uint32_t>(target.value),
+                    });
+                } else if ((instruction & 0xFFFFFC1FU) == 0xD63F0000U) {
+                    ++analysis.unresolved_indirect_calls;
+                }
+                capture_callback_arguments(registers, analysis.callback_targets, source);
+                registers.fill({});
                 continue;
             }
             if ((instruction & 0x9F000000U) == 0x90000000U) {
@@ -2913,6 +3379,8 @@ private:
                                            ? native_string_at_rva(static_cast<uintptr_t>(target))
                                            : std::string();
                 if (!native.empty()) analysis.native_strings.push_back(native);
+                append_register_methods(registers[instruction & 31U],
+                                        analysis.callback_targets);
                 continue;
             }
             if ((instruction & 0x1F000000U) == 0x11000000U) {
@@ -2929,6 +3397,8 @@ private:
                         const std::string native = native_string_at_rva(
                                 static_cast<uintptr_t>(registers[destination].value));
                         if (!native.empty()) analysis.native_strings.push_back(native);
+                        append_register_methods(registers[destination],
+                                                analysis.callback_targets);
                     }
                 }
                 continue;
@@ -3018,13 +3488,178 @@ private:
             values.erase(std::unique(values.begin(), values.end()), values.end());
         };
         deduplicate(analysis.calls);
+        deduplicate(analysis.indirect_calls);
+        deduplicate(analysis.callback_targets);
         deduplicate(analysis.string_literals);
         deduplicate(analysis.native_strings);
         deduplicate(analysis.fields_read);
         deduplicate(analysis.fields_written);
+        deduplicate(analysis.virtual_dispatches);
         analysis.calls.erase(
                 std::remove(analysis.calls.begin(), analysis.calls.end(), method_index),
                 analysis.calls.end());
+    }
+
+    int32_t vtable_method(uint32_t type_index, uint32_t slot) const {
+        TypeDefinition definition{};
+        if (type_index >= profile_.counts.type_definitions ||
+            !read_type_definition(type_index, definition) || definition.vtable_start < 0 ||
+            slot >= definition.vtable_count) {
+            return -1;
+        }
+        const uint8_t *record = metadata_.record(
+                kVtableMethods, static_cast<int64_t>(definition.vtable_start) + slot, 4);
+        if (!record) {
+            return -1;
+        }
+        constexpr uint32_t kMethodDefinitionUsage = 3;
+        constexpr uint32_t kEncodedIndexMask = 0x1FFFFFFF;
+        const uint32_t encoded = read_value<uint32_t>(record);
+        if ((encoded >> 29U) != kMethodDefinitionUsage) {
+            return -1;
+        }
+        const uint32_t method = (encoded & kEncodedIndexMask) >> 1U;
+        return method < profile_.counts.methods ? static_cast<int32_t>(method) : -1;
+    }
+
+    bool resolve_virtual_dispatches() {
+        std::unordered_map<uint32_t, uint32_t> support;
+        uint32_t sites = 0;
+        for (const MethodAnalysis &analysis : method_analysis_) {
+            for (const VirtualDispatchSite &site : analysis.virtual_dispatches) {
+                TypeDefinition definition{};
+                if (!read_type_definition(site.type_index, definition) ||
+                    definition.vtable_count == 0) {
+                    continue;
+                }
+                ++sites;
+                for (uint32_t slot = 0; slot < definition.vtable_count; ++slot) {
+                    const int64_t candidate = static_cast<int64_t>(site.class_offset) -
+                                              static_cast<int64_t>(slot) *
+                                                      profile_.virtual_invoke_stride;
+                    if (candidate < profile_.vtable_search_min_offset ||
+                        candidate > profile_.vtable_search_max_offset ||
+                        (candidate & 7) != 0) {
+                        continue;
+                    }
+                    ++support[static_cast<uint32_t>(candidate)];
+                }
+            }
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> ranked(support.begin(), support.end());
+        std::sort(ranked.begin(), ranked.end(), [](const auto &left, const auto &right) {
+            return left.second != right.second ? left.second > right.second
+                                               : left.first > right.first;
+        });
+        if (!ranked.empty()) {
+            const uint32_t second = ranked.size() > 1 ? ranked[1].second : 0;
+            const uint32_t profile_support = support[profile_.vtable_offset];
+            LOGI("ARM64 virtual dispatch inference: sites=%u profile=0x%X/%u "
+                 "best=0x%X/%u second=%u",
+                 sites, profile_.vtable_offset, profile_support, ranked[0].first,
+                 ranked[0].second, second);
+            if (profile_.vtable_offset != 0 && profile_support >= 8) {
+                inferred_vtable_offset_ = profile_.vtable_offset;
+            } else if (ranked[0].second >= 8 && ranked[0].second > second) {
+                inferred_vtable_offset_ = ranked[0].first;
+            }
+        }
+        if (inferred_vtable_offset_ == 0) {
+            return true;
+        }
+
+        for (MethodAnalysis &analysis : method_analysis_) {
+            for (const VirtualDispatchSite &site : analysis.virtual_dispatches) {
+                if (site.class_offset < inferred_vtable_offset_) {
+                    continue;
+                }
+                const uint32_t delta = site.class_offset - inferred_vtable_offset_;
+                if (delta % profile_.virtual_invoke_stride != 0) {
+                    continue;
+                }
+                const uint32_t slot = delta / profile_.virtual_invoke_stride;
+                const int32_t target = vtable_method(site.type_index, slot);
+                if (target >= 0) {
+                    analysis.virtual_calls.push_back(static_cast<uint32_t>(target));
+                    analysis.calls.push_back(static_cast<uint32_t>(target));
+                    ++resolved_virtual_dispatches_;
+                }
+            }
+            const auto deduplicate = [](auto &values) {
+                std::sort(values.begin(), values.end());
+                values.erase(std::unique(values.begin(), values.end()), values.end());
+            };
+            deduplicate(analysis.virtual_calls);
+            deduplicate(analysis.calls);
+        }
+        return true;
+    }
+
+    bool prepare_interprocedural_analysis() {
+        const auto append_limited = [](auto &destination, const auto &source, size_t limit) {
+            const size_t before = destination.size();
+            for (const auto &value : source) {
+                if (destination.size() >= limit) break;
+                if (std::find(destination.begin(), destination.end(), value) ==
+                    destination.end()) {
+                    destination.push_back(value);
+                }
+            }
+            return destination.size() != before;
+        };
+
+        uint32_t enriched = 0;
+        for (uint8_t depth = 1; depth <= 2; ++depth) {
+            for (uint32_t caller = 0; caller < method_analysis_.size(); ++caller) {
+                MethodAnalysis &analysis = method_analysis_[caller];
+                if (analysis.calls.empty() || analysis.calls.size() > 4) {
+                    continue;
+                }
+                bool changed = false;
+                for (const uint32_t callee : analysis.calls) {
+                    if (callee >= method_analysis_.size() || callee == caller) continue;
+                    const MethodAnalysis &target = method_analysis_[callee];
+                    if (depth == 1) {
+                        changed |= append_limited(
+                                analysis.propagated_calls, target.calls, 12);
+                        changed |= append_limited(
+                                analysis.propagated_string_literals,
+                                target.string_literals, 8);
+                        changed |= append_limited(
+                                analysis.propagated_native_strings,
+                                target.native_strings, 8);
+                        changed |= append_limited(
+                                analysis.propagated_fields_read,
+                                target.fields_read, 8);
+                        changed |= append_limited(
+                                analysis.propagated_fields_written,
+                                target.fields_written, 8);
+                    } else if (target.interprocedural_depth == depth - 1) {
+                        changed |= append_limited(
+                                analysis.propagated_calls,
+                                target.propagated_calls, 12);
+                        changed |= append_limited(
+                                analysis.propagated_string_literals,
+                                target.propagated_string_literals, 8);
+                        changed |= append_limited(
+                                analysis.propagated_native_strings,
+                                target.propagated_native_strings, 8);
+                        changed |= append_limited(
+                                analysis.propagated_fields_read,
+                                target.propagated_fields_read, 8);
+                        changed |= append_limited(
+                                analysis.propagated_fields_written,
+                                target.propagated_fields_written, 8);
+                    }
+                }
+                if (changed) {
+                    if (analysis.interprocedural_depth == 0) ++enriched;
+                    analysis.interprocedural_depth = depth;
+                }
+            }
+        }
+        LOGI("Interprocedural summaries: %u wrapper methods enriched", enriched);
+        return true;
     }
 
     bool prepare_binary_analysis() {
@@ -3033,7 +3668,7 @@ private:
         }
         methods_by_pointer_.clear();
         sorted_method_pointers_.clear();
-        methods_by_pointer_.reserve(kExpectedMethodCount * 2);
+        methods_by_pointer_.reserve(profile_.counts.methods * 2);
 
         for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
             ImageDefinition image{};
@@ -3063,7 +3698,7 @@ private:
         }
         std::sort(sorted_method_pointers_.begin(), sorted_method_pointers_.end());
 
-        for (uint32_t method_index = 0; method_index < kExpectedMethodCount; ++method_index) {
+        for (uint32_t method_index = 0; method_index < profile_.counts.methods; ++method_index) {
             const uintptr_t pointer = method_pointers_[method_index];
             if (!pointer) continue;
             const auto next = std::upper_bound(sorted_method_pointers_.begin(),
@@ -3071,23 +3706,42 @@ private:
             uintptr_t end = pointer + sizeof(uint32_t);
             if (next != sorted_method_pointers_.end()) end = *next;
             end = std::min(end, pointer + kMaxMethodScan);
-            end = std::min(end, base_ + kTextEndRva);
+            end = std::min(end, base_ + profile_.text_end_rva);
             MethodDefinition method{};
             if (!read_method(method_index, method)) return false;
             analyze_method_arm64(method_index, pointer, end, method,
                                  method_analysis_[method_index]);
         }
-        return !failed_;
+        if (failed_ || !resolve_virtual_dispatches() || !prepare_interprocedural_analysis()) {
+            return false;
+        }
+        uint64_t indirect_edges = 0;
+        uint64_t virtual_edges = 0;
+        uint64_t callback_targets = 0;
+        uint64_t unresolved_indirect = 0;
+        for (const MethodAnalysis &analysis : method_analysis_) {
+            indirect_edges += analysis.indirect_calls.size();
+            virtual_edges += analysis.virtual_calls.size();
+            callback_targets += analysis.callback_targets.size();
+            unresolved_indirect += analysis.unresolved_indirect_calls;
+        }
+        LOGI("ARM64 indirect analysis: resolved=%llu virtual=%llu callbacks=%llu "
+             "unresolved=%llu",
+             static_cast<unsigned long long>(indirect_edges),
+             static_cast<unsigned long long>(virtual_edges),
+             static_cast<unsigned long long>(callback_targets),
+             static_cast<unsigned long long>(unresolved_indirect));
+        return true;
     }
 
     bool prepare_compiler_generated_links() {
         std::unordered_map<uint32_t, std::set<uint32_t>> callers_by_type;
-        for (uint32_t caller = 0; caller < kExpectedMethodCount; ++caller) {
+        for (uint32_t caller = 0; caller < profile_.counts.methods; ++caller) {
             MethodDefinition caller_method{};
             if (!read_method(caller, caller_method)) return false;
             for (const uint32_t callee : method_analysis_[caller].calls) {
                 MethodDefinition callee_method{};
-                if (callee >= kExpectedMethodCount || !read_method(callee, callee_method)) {
+                if (callee >= profile_.counts.methods || !read_method(callee, callee_method)) {
                     return false;
                 }
                 const uint32_t owner = callee_method.declaring_type;
@@ -3152,6 +3806,285 @@ private:
         return true;
     }
 
+    static std::string ascii_lower(std::string_view value) {
+        std::string result(value);
+        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return result;
+    }
+
+    std::string graph_subject(const MethodDefinition &method, std::string_view name,
+                              std::string_view verb) {
+        std::string_view suffix = name;
+        if (suffix.size() > verb.size() &&
+            ascii_lower(suffix.substr(0, verb.size())) == ascii_lower(verb)) {
+            suffix.remove_prefix(verb.size());
+            while (!suffix.empty() && (suffix.front() == '_' || suffix.front() == '.')) {
+                suffix.remove_prefix(1);
+            }
+        }
+        std::string subject = pascal_identifier(suffix, "");
+        if (!subject.empty() && ascii_lower(subject) != ascii_lower(verb)) {
+            if (subject.size() > 56) subject.resize(56);
+            return subject;
+        }
+        if (method.parameter_count != 0) {
+            ParameterDefinition parameter{};
+            if (read_parameter(method.parameter_start, parameter) && parameter.type_index >= 0 &&
+                static_cast<uint32_t>(parameter.type_index) < type_count_) {
+                subject = alias_component(
+                        type_name(static_cast<uint32_t>(parameter.type_index)), "Service");
+                if (!subject.empty() && subject != "Object" && subject != "Value") {
+                    return subject;
+                }
+            }
+        }
+        return pascal_identifier(definition_full_name(method.declaring_type), "Service");
+    }
+
+    bool method_has_callback_parameter(const MethodDefinition &method) {
+        for (uint32_t local = 0; local < method.parameter_count; ++local) {
+            ParameterDefinition parameter{};
+            if (!read_parameter(static_cast<int64_t>(method.parameter_start) + local, parameter) ||
+                parameter.type_index < 0 ||
+                static_cast<uint32_t>(parameter.type_index) >= type_count_) {
+                continue;
+            }
+            const std::string type = ascii_lower(type_name(
+                    static_cast<uint32_t>(parameter.type_index)));
+            for (const std::string_view marker : {
+                    "action", "func", "delegate", "callback", "listener", "observer",
+                    "unityevent", "predicate",
+            }) {
+                if (type.find(marker) != std::string::npos) return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<uint32_t> callback_candidates(uint32_t caller, uint32_t subscription_callee) {
+        std::vector<uint32_t> result = method_analysis_[caller].callback_targets;
+        for (const uint32_t candidate : method_analysis_[caller].calls) {
+            if (candidate == subscription_callee || candidate >= profile_.counts.methods) continue;
+            MethodDefinition method{};
+            if (!read_method(candidate, method)) continue;
+            const bool generated_owner = method.declaring_type < compiler_generated_types_.size() &&
+                                         compiler_generated_types_[method.declaring_type];
+            if (method_roles_[candidate] == MethodRole::None &&
+                (compiler_generated_methods_[candidate] || generated_owner)) {
+                result.push_back(candidate);
+            }
+        }
+        for (const uint32_t type_index : generated_types_by_method_[caller]) {
+            TypeDefinition type{};
+            if (!read_type_definition(type_index, type)) continue;
+            for (uint32_t local = 0; local < type.method_count; ++local) {
+                const uint32_t candidate = static_cast<uint32_t>(type.method_start) + local;
+                MethodDefinition method{};
+                if (!read_method(candidate, method)) continue;
+                const std::string_view name = metadata_.string(method.name_index);
+                if (name != ".ctor" && name != ".cctor" &&
+                    method_roles_[candidate] == MethodRole::None) {
+                    result.push_back(candidate);
+                }
+            }
+        }
+        std::sort(result.begin(), result.end());
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        if (result.size() > 8) result.resize(8);
+        return result;
+    }
+
+    bool prepare_event_di_graph() {
+        event_di_edges_.clear();
+        std::unordered_set<std::string> seen;
+        const auto add_candidate = [this](uint32_t method_index, std::string prefix,
+                                          const std::string &subject, uint32_t score) {
+            if (method_index >= method_graph_candidates_.size() || subject.empty() ||
+                score <= method_graph_scores_[method_index]) {
+                return;
+            }
+            method_graph_candidates_[method_index] = {
+                    subject, std::move(prefix), AliasSource::EventDiGraph};
+            method_graph_scores_[method_index] = score;
+        };
+        const auto add_edge = [this, &seen](EventDiEdge edge) {
+            const std::string key = edge.relation + '|' + std::to_string(edge.source_method) +
+                                    '|' + std::to_string(edge.callee_method) + '|' +
+                                    std::to_string(edge.target_method) + '|' + edge.subject;
+            if (seen.insert(key).second) {
+                event_di_edges_.push_back(std::move(edge));
+            }
+        };
+
+        for (uint32_t caller = 0; caller < profile_.counts.methods; ++caller) {
+            const MethodAnalysis &analysis = method_analysis_[caller];
+            for (const uint32_t callee_index : analysis.calls) {
+                MethodDefinition callee{};
+                if (callee_index >= profile_.counts.methods ||
+                    !read_method(callee_index, callee)) {
+                    return false;
+                }
+                const std::string_view raw_name = metadata_.string(callee.name_index);
+                const std::string name = ascii_lower(raw_name);
+                const std::string owner_name = ascii_lower(
+                        definition_full_name(callee.declaring_type));
+                const bool callback_parameter = method_has_callback_parameter(callee);
+                const bool signal_context =
+                        owner_name.find("event") != std::string::npos ||
+                        owner_name.find("signal") != std::string::npos ||
+                        owner_name.find("observable") != std::string::npos ||
+                        owner_name.find("listener") != std::string::npos ||
+                        owner_name.find("callback") != std::string::npos;
+                const bool di_context =
+                        owner_name.find("container") != std::string::npos ||
+                        owner_name.find("resolver") != std::string::npos ||
+                        owner_name.find("installer") != std::string::npos ||
+                        owner_name.find("inject") != std::string::npos ||
+                        owner_name.find("dependency") != std::string::npos ||
+                        owner_name.find("serviceprovider") != std::string::npos ||
+                        owner_name.find("servicecollection") != std::string::npos ||
+                        owner_name.find("vcontainer") != std::string::npos;
+                std::string relation;
+                std::string caller_prefix;
+                std::string verb;
+                uint32_t score = 0;
+                if (name.starts_with("add_")) {
+                    relation = "event_subscribe";
+                    caller_prefix = "Subscribes";
+                    verb = "add_";
+                    score = 98;
+                } else if (name.starts_with("remove_")) {
+                    relation = "event_unsubscribe";
+                    caller_prefix = "Unsubscribes";
+                    verb = "remove_";
+                    score = 98;
+                } else if ((name.starts_with("unsubscribe") ||
+                            name.starts_with("removelistener") ||
+                            name.starts_with("removecallback") ||
+                            name.starts_with("disconnect")) &&
+                           (callback_parameter || signal_context)) {
+                    relation = "signal_unsubscribe";
+                    caller_prefix = "Unsubscribes";
+                    verb = name.starts_with("removelistener")
+                           ? "removelistener"
+                           : (name.starts_with("removecallback")
+                              ? "removecallback"
+                              : (name.starts_with("disconnect") ? "disconnect"
+                                                                 : "unsubscribe"));
+                    score = 90;
+                } else if ((name.starts_with("subscribe") ||
+                            name.starts_with("addlistener") ||
+                            (name.starts_with("addcallback") && callback_parameter) ||
+                            name.starts_with("connect")) &&
+                           (callback_parameter || signal_context)) {
+                    relation = "signal_subscribe";
+                    caller_prefix = "Subscribes";
+                    verb = name.starts_with("addlistener")
+                           ? "addlistener"
+                           : (name.starts_with("addcallback")
+                              ? "addcallback"
+                              : (name.starts_with("connect") ? "connect" : "subscribe"));
+                    score = 90;
+                } else if (di_context &&
+                           (name.starts_with("register") || name.starts_with("bind") ||
+                            name.starts_with("addsingleton") ||
+                            name.starts_with("addtransient") ||
+                            name.starts_with("addscoped") || name.starts_with("install"))) {
+                    relation = "di_register";
+                    caller_prefix = "Registers";
+                    verb = name.find("bind") != std::string::npos ? "bind" : "register";
+                    score = 86;
+                } else if (di_context &&
+                           (name.starts_with("resolve") || name.starts_with("getservice"))) {
+                    relation = "di_resolve";
+                    caller_prefix = "Resolves";
+                    verb = name.find("resolve") != std::string::npos ? "resolve" : "getservice";
+                    score = 84;
+                } else if (di_context && name.starts_with("inject")) {
+                    relation = "di_inject";
+                    caller_prefix = "Injects";
+                    verb = "inject";
+                    score = 84;
+                }
+                if (relation.empty()) {
+                    continue;
+                }
+                const std::string subject = graph_subject(callee, raw_name, verb);
+                add_candidate(caller, caller_prefix, subject, score);
+
+                const bool subscription = relation.find("subscribe") != std::string::npos;
+                const std::vector<uint32_t> callbacks = subscription
+                                                        ? callback_candidates(caller, callee_index)
+                                                        : std::vector<uint32_t>();
+                if (subscription && !callbacks.empty()) {
+                    for (const uint32_t target : callbacks) {
+                        add_edge({relation, caller, callee_index, static_cast<int32_t>(target),
+                                  subject, "arm64_method_reference", score});
+                        add_candidate(target, "Handles", subject, score - 4);
+                    }
+                } else {
+                    add_edge({relation, caller, callee_index, -1, subject,
+                              "managed_call", score});
+                }
+            }
+            for (const uint32_t target : analysis.indirect_calls) {
+                MethodDefinition callee{};
+                if (!read_method(target, callee)) return false;
+                const std::string subject = graph_subject(
+                        callee, metadata_.string(callee.name_index), "invoke");
+                add_edge({"callback_invoke", caller, target, static_cast<int32_t>(target),
+                          subject, "arm64_blr", 88});
+            }
+        }
+        std::sort(event_di_edges_.begin(), event_di_edges_.end(),
+                  [](const EventDiEdge &left, const EventDiEdge &right) {
+                      if (left.source_method != right.source_method) {
+                          return left.source_method < right.source_method;
+                      }
+                      if (left.relation != right.relation) return left.relation < right.relation;
+                      if (left.callee_method != right.callee_method) {
+                          return left.callee_method < right.callee_method;
+                      }
+                      return left.target_method < right.target_method;
+                  });
+        LOGI("Event/DI graph: %zu semantic edges", event_di_edges_.size());
+        return true;
+    }
+
+    bool prepare_evidence_catalog() {
+        method_caller_counts_.assign(profile_.counts.methods, 0);
+        method_graph_edge_counts_.assign(profile_.counts.methods, 0);
+        field_read_reference_counts_.assign(profile_.counts.fields, 0);
+        field_write_reference_counts_.assign(profile_.counts.fields, 0);
+        for (const MethodAnalysis &analysis : method_analysis_) {
+            for (const uint32_t target : analysis.calls) {
+                if (target < method_caller_counts_.size()) ++method_caller_counts_[target];
+            }
+            for (const uint32_t field : analysis.fields_read) {
+                if (field < field_read_reference_counts_.size()) {
+                    ++field_read_reference_counts_[field];
+                }
+            }
+            for (const uint32_t field : analysis.fields_written) {
+                if (field < field_write_reference_counts_.size()) {
+                    ++field_write_reference_counts_[field];
+                }
+            }
+        }
+        for (const EventDiEdge &edge : event_di_edges_) {
+            if (edge.source_method < method_graph_edge_counts_.size()) {
+                ++method_graph_edge_counts_[edge.source_method];
+            }
+            if (edge.target_method >= 0 &&
+                static_cast<uint32_t>(edge.target_method) < method_graph_edge_counts_.size()) {
+                ++method_graph_edge_counts_[static_cast<uint32_t>(edge.target_method)];
+            }
+        }
+        return true;
+    }
+
     static bool ignored_semantic_word(std::string_view value) {
         for (const std::string_view ignored : {
                 "value", "null", "true", "false", "none", "main", "type", "item",
@@ -3192,27 +4125,36 @@ private:
         return component.empty() ? -1 : score;
     }
 
-    SemanticCandidate best_string_candidate(uint32_t method_index) const {
+    SemanticCandidate best_string_candidate(uint32_t method_index,
+                                            bool propagated = false) const {
         SemanticCandidate best{};
         int best_score = -1;
         const MethodAnalysis &analysis = method_analysis_[method_index];
-        for (const uint32_t literal : analysis.string_literals) {
+        const std::vector<uint32_t> &literals = propagated
+                                                ? analysis.propagated_string_literals
+                                                : analysis.string_literals;
+        const std::vector<std::string> &native_strings = propagated
+                                                        ? analysis.propagated_native_strings
+                                                        : analysis.native_strings;
+        const AliasSource source = propagated ? AliasSource::Interprocedural
+                                              : AliasSource::Arm64StringXref;
+        for (const uint32_t literal : literals) {
             const std::string_view value = metadata_.string_literal(literal);
             std::string component;
             const int score = string_semantic_score(value, component);
             if (score > best_score ||
                 (score == best_score && !component.empty() && component < best.subject)) {
                 best_score = score;
-                best = {std::move(component), "Uses", AliasSource::Arm64StringXref};
+                best = {std::move(component), "Uses", source};
             }
         }
-        for (const std::string &value : analysis.native_strings) {
+        for (const std::string &value : native_strings) {
             std::string component;
             const int score = string_semantic_score(value, component) - 5;
             if (score > best_score ||
                 (score == best_score && !component.empty() && component < best.subject)) {
                 best_score = score;
-                best = {std::move(component), "Uses", AliasSource::Arm64StringXref};
+                best = {std::move(component), "Uses", source};
             }
         }
         return best;
@@ -3223,7 +4165,8 @@ private:
                 ".ctor", ".cctor", "Create", "get_Task", "get_Shared", "op_Equality",
                 "op_Inequality", "op_Implicit", "op_Explicit", "Concat", "Format",
                 "IsNullOrEmpty", "GetTypeFromHandle", "GetEnumerator", "MoveNext",
-                "Dispose", "ToString", "GetHashCode", "Equals",
+                "Dispose", "ToString", "GetHashCode", "Equals", "Add", "Remove",
+                "Invoke", "Run", "Execute", "Handle",
         }) {
             if (name == ignored) return true;
         }
@@ -3254,12 +4197,16 @@ private:
         return score + static_cast<int>(std::min<size_t>(name.size(), 20));
     }
 
-    SemanticCandidate best_call_candidate(uint32_t method_index) const {
+    SemanticCandidate best_call_candidate(uint32_t method_index,
+                                          bool propagated = false) const {
         SemanticCandidate best{};
         int best_score = -1;
-        for (const uint32_t target : method_analysis_[method_index].calls) {
+        const MethodAnalysis &analysis = method_analysis_[method_index];
+        const std::vector<uint32_t> &calls = propagated
+                                             ? analysis.propagated_calls : analysis.calls;
+        for (const uint32_t target : calls) {
             MethodDefinition method{};
-            if (target >= kExpectedMethodCount || !read_method(target, method)) continue;
+            if (target >= profile_.counts.methods || !read_method(target, method)) continue;
             const std::string_view name = metadata_.string(method.name_index);
             const int score = call_semantic_score(name);
             std::string component;
@@ -3278,14 +4225,16 @@ private:
             if (score > best_score ||
                 (score == best_score && !component.empty() && component < best.subject)) {
                 best_score = score;
-                best = {std::move(component), "Calls", AliasSource::Arm64CallGraph};
+                best = {std::move(component), "Calls",
+                        propagated ? AliasSource::Interprocedural
+                                   : AliasSource::Arm64CallGraph};
             }
         }
         return best;
     }
 
     std::string field_semantic_subject(uint32_t field_index) const {
-        if (field_index >= kExpectedFieldCount) return {};
+        if (field_index >= profile_.counts.fields) return {};
         const SerializationHint &hint = field_serialization_hints_[field_index];
         if (!hint.name.empty()) return hint.name;
         FieldDefinition field{};
@@ -3296,25 +4245,34 @@ private:
         return pascal_identifier(name, "");
     }
 
-    SemanticCandidate best_field_candidate(uint32_t method_index) const {
+    SemanticCandidate best_field_candidate(uint32_t method_index,
+                                           bool propagated = false) const {
         const MethodAnalysis &analysis = method_analysis_[method_index];
-        if (analysis.fields_written.size() == 1) {
-            const std::string subject = field_semantic_subject(analysis.fields_written.front());
+        const std::vector<uint32_t> &written = propagated
+                                               ? analysis.propagated_fields_written
+                                               : analysis.fields_written;
+        const std::vector<uint32_t> &read = propagated
+                                            ? analysis.propagated_fields_read
+                                            : analysis.fields_read;
+        const AliasSource source = propagated ? AliasSource::Interprocedural
+                                              : AliasSource::Arm64FieldAccess;
+        if (written.size() == 1) {
+            const std::string subject = field_semantic_subject(written.front());
             if (!subject.empty()) {
-                return {subject, "Writes", AliasSource::Arm64FieldAccess};
+                return {subject, "Writes", source};
             }
         }
-        if (analysis.fields_read.size() == 1) {
-            const std::string subject = field_semantic_subject(analysis.fields_read.front());
+        if (read.size() == 1) {
+            const std::string subject = field_semantic_subject(read.front());
             if (!subject.empty()) {
-                return {subject, "Reads", AliasSource::Arm64FieldAccess};
+                return {subject, "Reads", source};
             }
         }
         return {};
     }
 
     SemanticCandidate semantic_method_candidate(uint32_t method_index) const {
-        if (method_index >= kExpectedMethodCount) return {};
+        if (method_index >= profile_.counts.methods) return {};
         if (!method_member_subjects_[method_index].empty()) {
             std::string prefix = "Uses";
             switch (method_roles_[method_index]) {
@@ -3328,11 +4286,21 @@ private:
             return {method_member_subjects_[method_index], prefix,
                     AliasSource::SerializationAttribute};
         }
+        if (method_index < method_graph_candidates_.size() &&
+            !method_graph_candidates_[method_index].subject.empty()) {
+            return method_graph_candidates_[method_index];
+        }
         SemanticCandidate candidate = best_string_candidate(method_index);
         if (!candidate.subject.empty()) return candidate;
         candidate = best_call_candidate(method_index);
         if (!candidate.subject.empty()) return candidate;
-        return best_field_candidate(method_index);
+        candidate = best_field_candidate(method_index);
+        if (!candidate.subject.empty()) return candidate;
+        candidate = best_call_candidate(method_index, true);
+        if (!candidate.subject.empty()) return candidate;
+        candidate = best_field_candidate(method_index, true);
+        if (!candidate.subject.empty()) return candidate;
+        return best_string_candidate(method_index, true);
     }
 
     std::string method_semantic_stem(uint32_t method_index) const {
@@ -3350,45 +4318,101 @@ private:
                         static_cast<uint32_t>(method.return_type)), "Value");
     }
 
+    std::string method_neighborhood_descriptor(uint32_t method_index,
+                                               std::string_view matching) const {
+        std::ostringstream descriptor;
+        descriptor << matching;
+        if (method_index >= method_analysis_.size()) return descriptor.str();
+        const MethodAnalysis &analysis = method_analysis_[method_index];
+        descriptor << "|indirect=" << !analysis.indirect_calls.empty()
+                   << "|virtual=" << !analysis.virtual_calls.empty()
+                   << "|callback=" << !analysis.callback_targets.empty()
+                   << "|interprocedural=" << static_cast<uint32_t>(
+                           analysis.interprocedural_depth);
+        size_t emitted = 0;
+        for (const uint32_t target : analysis.calls) {
+            if (emitted++ == 8) break;
+            MethodDefinition method{};
+            if (!read_method(target, method)) continue;
+            descriptor << "|call=" << normalized_structure_name(
+                    metadata_.string(method.name_index));
+        }
+        emitted = 0;
+        for (const uint32_t field_index : analysis.fields_read) {
+            if (emitted++ == 6) break;
+            FieldDefinition field{};
+            if (!read_field(field_index, field) || field.type_index < 0) continue;
+            descriptor << "|read=" << normalized_structure_name(
+                    const_cast<DumpGenerator *>(this)->type_name(
+                            static_cast<uint32_t>(field.type_index)));
+        }
+        emitted = 0;
+        for (const uint32_t field_index : analysis.fields_written) {
+            if (emitted++ == 6) break;
+            FieldDefinition field{};
+            if (!read_field(field_index, field) || field.type_index < 0) continue;
+            descriptor << "|write=" << normalized_structure_name(
+                    const_cast<DumpGenerator *>(this)->type_name(
+                            static_cast<uint32_t>(field.type_index)));
+        }
+        emitted = 0;
+        for (const uint32_t literal : analysis.string_literals) {
+            if (emitted++ == 4) break;
+            std::string component;
+            if (string_semantic_score(metadata_.string_literal(literal), component) >= 0) {
+                descriptor << "|string=" << component;
+            }
+        }
+        return descriptor.str();
+    }
+
     bool prepare_alias_catalog() {
-        type_aliases_.assign(kExpectedTypeDefinitionCount, {});
-        field_aliases_.assign(kExpectedFieldCount, {});
-        method_aliases_.assign(kExpectedMethodCount, {});
-        property_aliases_.assign(kExpectedPropertyCount, {});
-        event_aliases_.assign(kExpectedEventCount, {});
-        inherited_method_names_.assign(kExpectedMethodCount, {});
-        method_roles_.assign(kExpectedMethodCount, MethodRole::None);
-        method_confidences_.assign(kExpectedMethodCount, AliasConfidence::None);
-        method_sources_.assign(kExpectedMethodCount, AliasSource::None);
-        property_confidences_.assign(kExpectedPropertyCount, AliasConfidence::None);
-        property_sources_.assign(kExpectedPropertyCount, AliasSource::None);
-        event_confidences_.assign(kExpectedEventCount, AliasConfidence::None);
-        event_sources_.assign(kExpectedEventCount, AliasSource::None);
-        type_fingerprints_.assign(kExpectedTypeDefinitionCount, {});
-        type_confidences_.assign(kExpectedTypeDefinitionCount, AliasConfidence::None);
-        type_sources_.assign(kExpectedTypeDefinitionCount, AliasSource::None);
-        field_confidences_.assign(kExpectedFieldCount, AliasConfidence::None);
-        field_sources_.assign(kExpectedFieldCount, AliasSource::None);
-        field_serialization_hints_.assign(kExpectedFieldCount, {});
-        property_serialization_hints_.assign(kExpectedPropertyCount, {});
-        event_serialization_hints_.assign(kExpectedEventCount, {});
-        type_serialization_hints_.assign(kExpectedTypeDefinitionCount, {});
-        state_machine_links_.assign(kExpectedTypeDefinitionCount, {});
-        compiler_generated_types_.assign(kExpectedTypeDefinitionCount, 0);
-        compiler_generated_methods_.assign(kExpectedMethodCount, 0);
-        closure_source_methods_.assign(kExpectedTypeDefinitionCount, -1);
-        method_member_subjects_.assign(kExpectedMethodCount, {});
-        method_analysis_.assign(kExpectedMethodCount, {});
-        generated_types_by_method_.assign(kExpectedMethodCount, {});
-        method_pointers_.assign(kExpectedMethodCount, 0);
-        method_image_indices_.assign(kExpectedMethodCount, 0);
-        own_instance_fields_.assign(kExpectedTypeDefinitionCount, {});
-        previous_alias_count_ = static_cast<uint32_t>(previous_aliases_.size());
+        type_aliases_.assign(profile_.counts.type_definitions, {});
+        field_aliases_.assign(profile_.counts.fields, {});
+        method_aliases_.assign(profile_.counts.methods, {});
+        property_aliases_.assign(profile_.counts.properties, {});
+        event_aliases_.assign(profile_.counts.events, {});
+        inherited_method_names_.assign(profile_.counts.methods, {});
+        method_roles_.assign(profile_.counts.methods, MethodRole::None);
+        method_confidences_.assign(profile_.counts.methods, AliasConfidence::None);
+        method_sources_.assign(profile_.counts.methods, AliasSource::None);
+        method_assessments_.assign(profile_.counts.methods, {});
+        property_confidences_.assign(profile_.counts.properties, AliasConfidence::None);
+        property_sources_.assign(profile_.counts.properties, AliasSource::None);
+        property_assessments_.assign(profile_.counts.properties, {});
+        event_confidences_.assign(profile_.counts.events, AliasConfidence::None);
+        event_sources_.assign(profile_.counts.events, AliasSource::None);
+        event_assessments_.assign(profile_.counts.events, {});
+        type_fingerprints_.assign(profile_.counts.type_definitions, {});
+        type_matching_fingerprints_.assign(profile_.counts.type_definitions, {});
+        type_confidences_.assign(profile_.counts.type_definitions, AliasConfidence::None);
+        type_sources_.assign(profile_.counts.type_definitions, AliasSource::None);
+        type_assessments_.assign(profile_.counts.type_definitions, {});
+        field_confidences_.assign(profile_.counts.fields, AliasConfidence::None);
+        field_sources_.assign(profile_.counts.fields, AliasSource::None);
+        field_assessments_.assign(profile_.counts.fields, {});
+        field_serialization_hints_.assign(profile_.counts.fields, {});
+        property_serialization_hints_.assign(profile_.counts.properties, {});
+        event_serialization_hints_.assign(profile_.counts.events, {});
+        type_serialization_hints_.assign(profile_.counts.type_definitions, {});
+        state_machine_links_.assign(profile_.counts.type_definitions, {});
+        compiler_generated_types_.assign(profile_.counts.type_definitions, 0);
+        compiler_generated_methods_.assign(profile_.counts.methods, 0);
+        closure_source_methods_.assign(profile_.counts.type_definitions, -1);
+        method_member_subjects_.assign(profile_.counts.methods, {});
+        method_graph_candidates_.assign(profile_.counts.methods, {});
+        method_graph_scores_.assign(profile_.counts.methods, 0);
+        method_analysis_.assign(profile_.counts.methods, {});
+        generated_types_by_method_.assign(profile_.counts.methods, {});
+        method_pointers_.assign(profile_.counts.methods, 0);
+        method_image_indices_.assign(profile_.counts.methods, 0);
+        own_instance_fields_.assign(profile_.counts.type_definitions, {});
+        previous_alias_count_ = static_cast<uint32_t>(previous_alias_rows_.size());
         migrated_aliases_ = 0;
         version_diff_rows_.clear();
 
         definition_by_runtime_type_.assign(type_count_, -1);
-        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+        for (uint32_t type_index = 0; type_index < profile_.counts.type_definitions; ++type_index) {
             TypeDefinition definition{};
             if (!read_type_definition(type_index, definition) ||
                 definition.byval_type_index < 0 ||
@@ -3454,10 +4478,10 @@ private:
             }
         }
 
-        std::vector<uint8_t> ambiguous(kExpectedMethodCount, 0);
+        std::vector<uint8_t> ambiguous(profile_.counts.methods, 0);
         constexpr uint32_t kMethodDefinitionUsage = 3;
         constexpr uint32_t kEncodedIndexMask = 0x1FFFFFFF;
-        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+        for (uint32_t type_index = 0; type_index < profile_.counts.type_definitions; ++type_index) {
             TypeDefinition definition{};
             if (!read_type_definition(type_index, definition)) {
                 return false;
@@ -3514,7 +4538,7 @@ private:
                     }
                     const uint32_t implementation_index =
                             (encoded & kEncodedIndexMask) >> 1U;
-                    if (implementation_index >= kExpectedMethodCount) {
+                    if (implementation_index >= profile_.counts.methods) {
                         continue;
                     }
                     MethodDefinition implementation{};
@@ -3537,14 +4561,15 @@ private:
                 }
             }
         }
-        for (uint32_t index = 0; index < kExpectedMethodCount; ++index) {
+        for (uint32_t index = 0; index < profile_.counts.methods; ++index) {
             if (ambiguous[index]) {
                 inherited_method_names_[index].clear();
             }
         }
 
         if (!prepare_custom_attributes() || !prepare_binary_analysis() ||
-            !prepare_compiler_generated_links()) {
+            !prepare_compiler_generated_links() || !prepare_event_di_graph() ||
+            !prepare_evidence_catalog()) {
             return false;
         }
 
@@ -3569,7 +4594,8 @@ private:
         }
         std::ostream output(&buffer);
         output << "kind,index,image,owner,owner_alias,token,rva,original,alias,confidence,source,"
-                  "structural_fingerprint,details\n";
+                  "structural_fingerprint,details,confidence_score,evidence_count,evidence,"
+                  "matching_fingerprint,neighborhood_fingerprint\n";
         uint32_t aliases = 0;
         std::unordered_map<std::string, uint32_t> type_shape_occurrences;
         const auto type_component = [this](uint32_t runtime_type_index,
@@ -3618,9 +4644,20 @@ private:
                            << "|events=" << definition.event_count
                            << "|interfaces=" << definition.interfaces_count;
                 const uint32_t shape_ordinal = type_shape_occurrences[type_shape.str()]++;
+                const std::string type_matching_descriptor = type_shape.str();
                 const std::string type_descriptor =
                         type_shape.str() + "|ordinal=" + std::to_string(shape_ordinal);
                 type_fingerprints_[type_index] = structural_fingerprint(type_descriptor);
+                type_matching_fingerprints_[type_index] =
+                        structural_fingerprint(type_matching_descriptor);
+                std::string type_neighborhood_descriptor = type_matching_descriptor +
+                        "|state_machine=" +
+                        std::to_string(state_machine_links_[type_index].kind !=
+                                       StateMachineKind::None) +
+                        "|compiler_generated=" +
+                        std::to_string(compiler_generated_types_[type_index] != 0) +
+                        "|serialization=" +
+                        std::to_string(!type_serialization_hints_[type_index].name.empty());
                 if (is_obfuscated_name(raw_type_name)) {
                     std::string details = "base=" + parent + ";namespace=" +
                                           std::string(metadata_.string(definition.namespace_index)) +
@@ -3662,7 +4699,8 @@ private:
                     type_aliases_[type_index] = write_alias_row(
                             output, "type", type_index, image_name, "", "", definition.token,
                             "-1", raw_type_name, std::move(alias), details, confidence, source,
-                            type_descriptor);
+                            type_descriptor, type_matching_descriptor,
+                            type_neighborhood_descriptor);
                     type_confidences_[type_index] = confidence;
                     type_sources_[type_index] = source;
                     ++aliases;
@@ -3786,10 +4824,22 @@ private:
                                                    "|attrs=" +
                                                    std::to_string(runtime.attrs) + "|offset=" +
                                                    std::to_string(offset);
+                    const std::string matching_descriptor =
+                            type_matching_fingerprints_[type_index] + "|field|type=" +
+                            normalized_structure_name(field_type) + "|attrs=" +
+                            std::to_string(runtime.attrs);
+                    const std::string neighborhood_descriptor = matching_descriptor +
+                            "|offset=" + std::to_string(offset) + "|reads=" +
+                            std::to_string(field_read_reference_counts_[field_index]) +
+                            "|writes=" +
+                            std::to_string(field_write_reference_counts_[field_index]) +
+                            "|serialization=" +
+                            std::to_string(!serialization.name.empty());
                     field_aliases_[field_index] = write_alias_row(
                             output, "field", field_index, image_name, owner, owner_alias,
                             field.token, "-1", name, std::move(alias), details,
-                            field_confidence, field_source, descriptor);
+                            field_confidence, field_source, descriptor, matching_descriptor,
+                            neighborhood_descriptor);
                     field_confidences_[field_index] = field_confidence;
                     field_sources_[field_index] = field_source;
                     ++aliases;
@@ -3885,11 +4935,20 @@ private:
                                                    "|get=" +
                                                    std::to_string(property.get >= 0) + "|set=" +
                                                    std::to_string(property.set >= 0);
+                    const std::string matching_descriptor =
+                            type_matching_fingerprints_[type_index] + "|property|type=" +
+                            normalized_structure_name(value_type) + "|get=" +
+                            std::to_string(property.get >= 0) + "|set=" +
+                            std::to_string(property.set >= 0);
+                    const std::string neighborhood_descriptor = matching_descriptor +
+                            "|serialization=" +
+                            std::to_string(!serialization.name.empty());
                     property_aliases_[property_index] = write_alias_row(
                             output, "property", property_index, image_name, owner,
                             owner_alias, property.token, "-1", name, std::move(alias), details,
                             property_confidences_[property_index],
-                            property_sources_[property_index], descriptor);
+                            property_sources_[property_index], descriptor, matching_descriptor,
+                            neighborhood_descriptor);
                     ++aliases;
                 }
 
@@ -3953,11 +5012,19 @@ private:
                                                    "|event|local=" + std::to_string(local) +
                                                    "|type=" +
                                                    normalized_structure_name(event_type);
+                    const std::string matching_descriptor =
+                            type_matching_fingerprints_[type_index] + "|event|type=" +
+                            normalized_structure_name(event_type);
+                    const std::string neighborhood_descriptor = matching_descriptor +
+                            "|add=" + std::to_string(event.add >= 0) + "|remove=" +
+                            std::to_string(event.remove >= 0) + "|serialization=" +
+                            std::to_string(!serialization.name.empty());
                     event_aliases_[event_index] = write_alias_row(
                             output, "event", event_index, image_name, owner, owner_alias,
                             event.token, "-1", name, std::move(alias), details,
                             event_confidences_[event_index],
-                            event_sources_[event_index], descriptor);
+                            event_sources_[event_index], descriptor, matching_descriptor,
+                            neighborhood_descriptor);
                     ++aliases;
                 }
 
@@ -4030,6 +5097,13 @@ private:
                                                           std::to_string(method.flags) + "|slot=" +
                                                           std::to_string(method.slot) + "|role=" +
                                                           role_name;
+                    const std::string method_matching_descriptor =
+                            type_matching_fingerprints_[type_index] +
+                            "|method|signature=" + signature_shape + "|flags=" +
+                            std::to_string(method.flags) + "|slot=" +
+                            std::to_string(method.slot) + "|role=" + role_name;
+                    const std::string method_neighborhood = method_neighborhood_descriptor(
+                            method_index, method_matching_descriptor);
 
                     if (!accessor_alias_prefix(name).empty()) {
                         std::string alias;
@@ -4105,7 +5179,8 @@ private:
                                 output, "method", method_index, image_name, owner,
                                 owner_alias, method.token, rva, name, std::move(alias), details,
                                 method_confidences_[method_index],
-                                method_sources_[method_index], method_descriptor);
+                                method_sources_[method_index], method_descriptor,
+                                method_matching_descriptor, method_neighborhood);
                         ++aliases;
                     }
 
@@ -4133,10 +5208,15 @@ private:
                         const std::string descriptor = method_descriptor + "|parameter|position=" +
                                                        std::to_string(parameter_index) + "|type=" +
                                                        normalized_structure_name(parameter_type);
+                        const std::string matching_descriptor =
+                                method_matching_descriptor + "|parameter|position=" +
+                                std::to_string(parameter_index) + "|type=" +
+                                normalized_structure_name(parameter_type);
                         write_alias_row(output, "parameter", global_parameter_index, image_name,
                                         owner, owner_alias, parameter.token, rva, parameter_name,
                                         parameter_alias, details, AliasConfidence::Exact,
-                                        AliasSource::ParameterPosition, descriptor);
+                                        AliasSource::ParameterPosition, descriptor,
+                                        matching_descriptor, matching_descriptor);
                         ++aliases;
                     }
                 }
@@ -4172,11 +5252,14 @@ private:
             ++aliases;
         }
 
-        for (auto &[fingerprint, previous] : previous_aliases_) {
+        for (const PreviousAlias &previous : previous_alias_rows_) {
             if (!previous.seen) {
-                version_diff_rows_.push_back({"removed", previous.kind, fingerprint,
-                                              std::to_string(previous.index), "-1",
-                                              previous.original, "", previous.alias, ""});
+                version_diff_rows_.push_back({
+                        "removed", "none", "0", previous.kind,
+                        previous.structural_fingerprint, previous.matching_fingerprint,
+                        std::to_string(previous.index), "-1", previous.original, "",
+                        previous.alias, "", std::to_string(previous.confidence_score), "0",
+                        previous.evidence, ""});
             }
         }
         std::sort(version_diff_rows_.begin(), version_diff_rows_.end(),
@@ -4229,7 +5312,7 @@ private:
 
     std::string method_xref_name(uint32_t method_index) const {
         MethodDefinition method{};
-        if (method_index >= kExpectedMethodCount || !read_method(method_index, method)) {
+        if (method_index >= profile_.counts.methods || !read_method(method_index, method)) {
             return "invalid";
         }
         const std::string_view original = metadata_.string(method.name_index);
@@ -4239,12 +5322,25 @@ private:
 
     std::string field_xref_name(uint32_t field_index) const {
         FieldDefinition field{};
-        if (field_index >= kExpectedFieldCount || !read_field(field_index, field)) {
+        if (field_index >= profile_.counts.fields || !read_field(field_index, field)) {
             return "invalid";
         }
         const std::string_view original = metadata_.string(field.name_index);
         return field_index < field_aliases_.size() && !field_aliases_[field_index].empty()
                ? field_aliases_[field_index] : std::string(original);
+    }
+
+    std::string method_owner_name(uint32_t method_index) const {
+        MethodDefinition method{};
+        TypeDefinition owner{};
+        if (method_index >= profile_.counts.methods || !read_method(method_index, method) ||
+            method.declaring_type >= profile_.counts.type_definitions ||
+            !read_type_definition(method.declaring_type, owner) || owner.byval_type_index < 0) {
+            return "invalid";
+        }
+        return const_cast<DumpGenerator *>(this)->type_name(
+                static_cast<uint32_t>(owner.byval_type_index), false, 0,
+                OutputMode::Readable);
     }
 
     bool write_semantic_xrefs(const std::string &temporary_path, DumpResult &result) {
@@ -4255,21 +5351,26 @@ private:
         }
         std::ostream output(&buffer);
         output << "kind,index,image,owner,symbol,symbol_alias,rva,relation,call_count,calls,"
+                  "indirect_call_count,indirect_calls,virtual_call_count,virtual_calls,"
+                  "callback_target_count,callback_targets,unresolved_indirect_count,"
                   "string_count,string_literals,fields_read_count,fields_read,"
-                  "fields_written_count,fields_written,details\n";
+                  "fields_written_count,fields_written,interprocedural_depth,"
+                  "propagated_call_count,propagated_calls,details\n";
         uint32_t rows = 0;
-        for (uint32_t method_index = 0; method_index < kExpectedMethodCount; ++method_index) {
+        for (uint32_t method_index = 0; method_index < profile_.counts.methods; ++method_index) {
             const MethodAnalysis &analysis = method_analysis_[method_index];
             const size_t string_count = analysis.string_literals.size() +
                                         analysis.native_strings.size();
             MethodDefinition method{};
             if (!read_method(method_index, method) ||
-                method.declaring_type >= kExpectedTypeDefinitionCount) {
+                method.declaring_type >= profile_.counts.type_definitions) {
                 return false;
             }
             const std::string_view method_name = metadata_.string(method.name_index);
             if (analysis.calls.empty() && string_count == 0 && analysis.fields_read.empty() &&
                 analysis.fields_written.empty() &&
+                analysis.callback_targets.empty() && analysis.unresolved_indirect_calls == 0 &&
+                analysis.interprocedural_depth == 0 &&
                 generated_types_by_method_[method_index].empty() &&
                 !(compiler_generated_methods_[method_index] &&
                   is_obfuscated_name(method_name))) {
@@ -4287,13 +5388,22 @@ private:
                     static_cast<uint32_t>(owner_definition.byval_type_index));
             const std::string method_alias = method_xref_name(method_index);
 
-            std::string calls;
-            const size_t call_limit = std::min<size_t>(analysis.calls.size(), 24);
-            for (size_t index = 0; index < call_limit; ++index) {
-                if (!calls.empty()) calls += ';';
-                calls += std::to_string(analysis.calls[index]) + ':' +
-                         method_xref_name(analysis.calls[index]);
-            }
+            const auto methods_text = [this](const std::vector<uint32_t> &methods,
+                                             size_t maximum = 24) {
+                std::string text;
+                const size_t limit = std::min(methods.size(), maximum);
+                for (size_t index = 0; index < limit; ++index) {
+                    if (!text.empty()) text += ';';
+                    text += std::to_string(methods[index]) + ':' +
+                            method_xref_name(methods[index]);
+                }
+                return text;
+            };
+            const std::string calls = methods_text(analysis.calls);
+            const std::string indirect_calls = methods_text(analysis.indirect_calls);
+            const std::string virtual_calls = methods_text(analysis.virtual_calls);
+            const std::string callback_targets = methods_text(analysis.callback_targets);
+            const std::string propagated_calls = methods_text(analysis.propagated_calls);
             std::string strings;
             size_t emitted_strings = 0;
             for (const uint32_t literal : analysis.string_literals) {
@@ -4318,7 +5428,10 @@ private:
                 return text;
             };
 
-            std::string relation = "arm64_analysis";
+            std::string relation = !analysis.virtual_calls.empty()
+                                   ? "arm64_virtual_dispatch"
+                                   : (!analysis.indirect_calls.empty()
+                                      ? "arm64_indirect_call" : "arm64_analysis");
             std::string details;
             if (compiler_generated_methods_[method_index]) {
                 details = "compiler_generated=true";
@@ -4339,6 +5452,20 @@ private:
                            analysis.fields_read.empty() && analysis.fields_written.empty()
                            ? "generated_relationship" : "arm64_and_generated";
             }
+            if (analysis.interprocedural_depth != 0) {
+                if (!details.empty()) details += ';';
+                details += "propagated_strings=" +
+                           std::to_string(analysis.propagated_string_literals.size() +
+                                          analysis.propagated_native_strings.size()) +
+                           ";propagated_fields_read=" +
+                           std::to_string(analysis.propagated_fields_read.size()) +
+                           ";propagated_fields_written=" +
+                           std::to_string(analysis.propagated_fields_written.size());
+                if (analysis.calls.empty() && string_count == 0 &&
+                    analysis.fields_read.empty() && analysis.fields_written.empty()) {
+                    relation = "interprocedural";
+                }
+            }
 
             output << csv_escape("method") << ',' << method_index << ','
                    << csv_escape(metadata_.string(image.name_index)) << ','
@@ -4349,11 +5476,18 @@ private:
                                  ? hex_value(method_pointers_[method_index] - base_) : "-1") << ','
                    << csv_escape(relation) << ',' << analysis.calls.size() << ','
                    << csv_escape(calls) << ','
-                   << string_count << ',' << csv_escape(strings) << ','
+                   << analysis.indirect_calls.size() << ',' << csv_escape(indirect_calls) << ','
+                   << analysis.virtual_calls.size() << ',' << csv_escape(virtual_calls) << ','
+                   << analysis.callback_targets.size() << ',' << csv_escape(callback_targets) << ','
+                   << analysis.unresolved_indirect_calls << ',' << string_count << ','
+                   << csv_escape(strings) << ','
                    << analysis.fields_read.size() << ','
                    << csv_escape(fields_text(analysis.fields_read)) << ','
                    << analysis.fields_written.size() << ','
                    << csv_escape(fields_text(analysis.fields_written)) << ','
+                   << static_cast<uint32_t>(analysis.interprocedural_depth) << ','
+                   << analysis.propagated_calls.size() << ','
+                   << csv_escape(propagated_calls) << ','
                    << csv_escape(details) << '\n';
             ++rows;
         }
@@ -4366,7 +5500,9 @@ private:
             output << csv_escape(kind) << ',' << index << ',' << csv_escape(image) << ','
                    << csv_escape(owner) << ',' << csv_escape(symbol) << ','
                    << csv_escape(alias) << ',' << csv_escape("-1") << ','
-                   << csv_escape(relation) << ",0,\"\",0,\"\",0,\"\",0,\"\","
+                   << csv_escape(relation)
+                   << ",0,\"\",0,\"\",0,\"\",0,\"\",0,0,\"\",0,\"\",0,\"\","
+                      "0,0,\"\","
                    << csv_escape(details) << '\n';
             ++rows;
         };
@@ -4477,6 +5613,179 @@ private:
         return true;
     }
 
+    bool write_event_di_graph(const std::string &temporary_path, DumpResult &result) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) {
+            LOGE("Cannot open %s", temporary_path.c_str());
+            return false;
+        }
+        std::ostream output(&buffer);
+        output << "relation,source_method_index,source_method,source_owner,callee_method_index,"
+                  "callee_method,callee_owner,target_method_index,target_method,target_owner,"
+                  "subject,evidence,confidence_score\n";
+        for (const EventDiEdge &edge : event_di_edges_) {
+            const bool target_valid = edge.target_method >= 0 &&
+                                      static_cast<uint32_t>(edge.target_method) <
+                                              profile_.counts.methods;
+            output << csv_escape(edge.relation) << ',' << edge.source_method << ','
+                   << csv_escape(method_xref_name(edge.source_method)) << ','
+                   << csv_escape(method_owner_name(edge.source_method)) << ','
+                   << edge.callee_method << ','
+                   << csv_escape(method_xref_name(edge.callee_method)) << ','
+                   << csv_escape(method_owner_name(edge.callee_method)) << ','
+                   << (target_valid ? std::to_string(edge.target_method) : "-1") << ','
+                   << csv_escape(target_valid
+                                 ? method_xref_name(static_cast<uint32_t>(edge.target_method))
+                                 : std::string()) << ','
+                   << csv_escape(target_valid
+                                 ? method_owner_name(static_cast<uint32_t>(edge.target_method))
+                                 : std::string()) << ','
+                   << csv_escape(edge.subject) << ',' << csv_escape(edge.evidence) << ','
+                   << edge.confidence_score << '\n';
+        }
+        output.flush();
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (!stream_ok || !closed || event_di_edges_.empty()) {
+            LOGE("Failed generating Event/DI graph");
+            return false;
+        }
+        result.event_di_edges = static_cast<uint32_t>(event_di_edges_.size());
+        result.event_di_graph_size = size;
+        result.event_di_graph_sha256 = std::move(digest);
+        LOGI("Generated Event/DI graph: %u rows", result.event_di_edges);
+        return true;
+    }
+
+    bool write_native_symbols(const std::string &temporary_path, DumpResult &result) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) {
+            LOGE("Cannot open %s", temporary_path.c_str());
+            return false;
+        }
+        std::ostream output(&buffer);
+        output << "rva,index,image,owner,original,alias,native_name,confidence,confidence_score,"
+                  "evidence,shared_method_count\n";
+        uint32_t rows = 0;
+        for (const uintptr_t pointer : sorted_method_pointers_) {
+            const auto found = methods_by_pointer_.find(pointer);
+            if (found == methods_by_pointer_.end() || found->second.empty()) continue;
+            uint32_t selected = found->second.front();
+            uint32_t selected_score = 0;
+            for (const uint32_t candidate : found->second) {
+                MethodDefinition definition{};
+                if (!read_method(candidate, definition)) return false;
+                const bool aliased = candidate < method_aliases_.size() &&
+                                     !method_aliases_[candidate].empty();
+                const uint32_t score = aliased && candidate < method_assessments_.size()
+                                       ? method_assessments_[candidate].score : 100;
+                if (score > selected_score ||
+                    (score == selected_score && candidate < selected)) {
+                    selected = candidate;
+                    selected_score = score;
+                }
+            }
+            MethodDefinition method{};
+            if (!read_method(selected, method)) return false;
+            ImageDefinition image{};
+            if (selected >= method_image_indices_.size() ||
+                !read_image(method_image_indices_[selected], image)) {
+                return false;
+            }
+            const std::string_view original = metadata_.string(method.name_index);
+            const std::string alias = method_xref_name(selected);
+            const std::string owner = method_owner_name(selected);
+            std::string native_name = sanitize_identifier(owner, "Type") + "__" +
+                                      sanitize_identifier(alias, "Method");
+            if (native_name.size() > 120) native_name.resize(120);
+            native_name += "__RVA_" + hex_value(pointer - base_).substr(2);
+            const bool aliased = selected < method_aliases_.size() &&
+                                 !method_aliases_[selected].empty();
+            AliasAssessment assessment = aliased && selected < method_assessments_.size()
+                                         ? method_assessments_[selected]
+                                         : AliasAssessment{100, 1, "metadata_name"};
+            output << csv_escape(hex_value(pointer - base_)) << ',' << selected << ','
+                   << csv_escape(metadata_.string(image.name_index)) << ','
+                   << csv_escape(owner) << ',' << csv_escape(original) << ','
+                   << csv_escape(alias) << ',' << csv_escape(native_name) << ','
+                   << csv_escape(aliased
+                                 ? confidence_name(method_confidences_[selected]) : "exact") << ','
+                   << assessment.score << ',' << csv_escape(assessment.evidence) << ','
+                   << found->second.size() << '\n';
+            ++rows;
+        }
+        output.flush();
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (!stream_ok || !closed || rows == 0) {
+            LOGE("Failed generating native symbol export");
+            return false;
+        }
+        result.native_symbols = rows;
+        result.native_symbols_size = size;
+        result.native_symbols_sha256 = std::move(digest);
+        LOGI("Generated native symbol export: %u unique RVAs", rows);
+        return true;
+    }
+
+    static bool write_text_artifact(const std::string &temporary_path,
+                                    std::string_view content, uint64_t &size,
+                                    std::string &digest) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) return false;
+        std::ostream output(&buffer);
+        output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        output.flush();
+        const bool stream_ok = output.good();
+        return buffer.close(digest, size) && stream_ok && size == content.size();
+    }
+
+    bool write_disassembler_imports(const std::string &ida_path,
+                                    const std::string &ghidra_path,
+                                    DumpResult &result) {
+        constexpr std::string_view ida_script = R"PY(# so2_dumper IDA importer by kvuco.
+import csv
+import ida_kernwin
+import ida_name
+import ida_nalt
+
+path = ida_kernwin.ask_file(False, "*.csv", "Select native-symbols.csv")
+if not path:
+    raise RuntimeError("native-symbols.csv was not selected")
+base = ida_nalt.get_imagebase()
+renamed = 0
+with open(path, "r", encoding="utf-8", newline="") as source:
+    for row in csv.DictReader(source):
+        address = base + int(row["rva"], 0)
+        if ida_name.set_name(address, row["native_name"], ida_name.SN_FORCE | ida_name.SN_NOCHECK):
+            renamed += 1
+print("so2_dumper renamed %d functions" % renamed)
+)PY";
+        constexpr std::string_view ghidra_script = R"PY(# so2_dumper Ghidra importer by kvuco.
+# @category so2_dumper
+import csv
+from ghidra.program.model.symbol import SourceType
+
+path = askFile("Select native-symbols.csv", "Open")
+base = currentProgram.getImageBase().getOffset()
+renamed = 0
+with open(path.getAbsolutePath(), "rb") as source:
+    for row in csv.DictReader(source):
+        address = toAddr(base + int(row["rva"], 0))
+        createLabel(address, row["native_name"], True, SourceType.USER_DEFINED)
+        renamed += 1
+print("so2_dumper renamed %d functions" % renamed)
+)PY";
+        return write_text_artifact(ida_path, ida_script, result.ida_import_size,
+                                   result.ida_import_sha256) &&
+               write_text_artifact(ghidra_path, ghidra_script, result.ghidra_import_size,
+                                   result.ghidra_import_sha256);
+    }
+
     bool write_version_diff(const std::string &temporary_path, DumpResult &result) {
         HashingFileBuffer buffer;
         if (!buffer.open(temporary_path)) {
@@ -4484,14 +5793,21 @@ private:
             return false;
         }
         std::ostream output(&buffer);
-        output << "status,kind,structural_fingerprint,old_index,new_index,old_original,"
-                  "new_original,old_alias,new_alias\n";
+        output << "status,match_mode,similarity_score,kind,structural_fingerprint,"
+                  "matching_fingerprint,old_index,new_index,old_original,new_original,"
+                  "old_alias,new_alias,old_confidence_score,new_confidence_score,"
+                  "old_evidence,new_evidence\n";
         for (const VersionDiffRow &row : version_diff_rows_) {
-            output << csv_escape(row.status) << ',' << csv_escape(row.kind) << ','
-                   << csv_escape(row.fingerprint) << ',' << csv_escape(row.old_index) << ','
-                   << csv_escape(row.new_index) << ',' << csv_escape(row.old_original) << ','
-                   << csv_escape(row.new_original) << ',' << csv_escape(row.old_alias) << ','
-                   << csv_escape(row.new_alias) << '\n';
+            output << csv_escape(row.status) << ',' << csv_escape(row.match_mode) << ','
+                   << csv_escape(row.similarity_score) << ',' << csv_escape(row.kind) << ','
+                   << csv_escape(row.fingerprint) << ','
+                   << csv_escape(row.matching_fingerprint) << ','
+                   << csv_escape(row.old_index) << ',' << csv_escape(row.new_index) << ','
+                   << csv_escape(row.old_original) << ',' << csv_escape(row.new_original) << ','
+                   << csv_escape(row.old_alias) << ',' << csv_escape(row.new_alias) << ','
+                   << csv_escape(row.old_confidence_score) << ','
+                   << csv_escape(row.new_confidence_score) << ','
+                   << csv_escape(row.old_evidence) << ',' << csv_escape(row.new_evidence) << '\n';
         }
         output.flush();
         const bool stream_ok = output.good();
@@ -4940,6 +6256,7 @@ private:
     MappedFile mapped_file_;
     std::string libunity_path_;
     std::string_view previous_alias_map_;
+    const VersionProfile &profile_;
     bool quiet_;
     uint32_t type_count_ = 0;
     uintptr_t type_pointers_ = 0;
@@ -4966,15 +6283,21 @@ private:
     std::vector<MethodRole> method_roles_;
     std::vector<AliasConfidence> method_confidences_;
     std::vector<AliasSource> method_sources_;
+    std::vector<AliasAssessment> method_assessments_;
     std::vector<AliasConfidence> property_confidences_;
     std::vector<AliasSource> property_sources_;
+    std::vector<AliasAssessment> property_assessments_;
     std::vector<AliasConfidence> event_confidences_;
     std::vector<AliasSource> event_sources_;
+    std::vector<AliasAssessment> event_assessments_;
     std::vector<std::string> type_fingerprints_;
+    std::vector<std::string> type_matching_fingerprints_;
     std::vector<AliasConfidence> type_confidences_;
     std::vector<AliasSource> type_sources_;
+    std::vector<AliasAssessment> type_assessments_;
     std::vector<AliasConfidence> field_confidences_;
     std::vector<AliasSource> field_sources_;
+    std::vector<AliasAssessment> field_assessments_;
     std::vector<SerializationHint> field_serialization_hints_;
     std::vector<SerializationHint> property_serialization_hints_;
     std::vector<SerializationHint> event_serialization_hints_;
@@ -4984,7 +6307,14 @@ private:
     std::vector<uint8_t> compiler_generated_methods_;
     std::vector<int32_t> closure_source_methods_;
     std::vector<std::string> method_member_subjects_;
+    std::vector<SemanticCandidate> method_graph_candidates_;
+    std::vector<uint32_t> method_graph_scores_;
     std::vector<MethodAnalysis> method_analysis_;
+    std::vector<EventDiEdge> event_di_edges_;
+    std::vector<uint32_t> method_caller_counts_;
+    std::vector<uint32_t> method_graph_edge_counts_;
+    std::vector<uint32_t> field_read_reference_counts_;
+    std::vector<uint32_t> field_write_reference_counts_;
     std::vector<std::vector<uint32_t>> generated_types_by_method_;
     std::vector<uintptr_t> method_pointers_;
     std::vector<uint32_t> method_image_indices_;
@@ -4992,10 +6322,14 @@ private:
     std::vector<std::vector<InstanceField>> own_instance_fields_;
     std::unordered_map<uintptr_t, std::vector<uint32_t>> methods_by_pointer_;
     std::vector<uintptr_t> sorted_method_pointers_;
-    std::unordered_map<std::string, PreviousAlias> previous_aliases_;
+    std::vector<PreviousAlias> previous_alias_rows_;
+    std::unordered_map<std::string, size_t> previous_by_structural_;
+    std::unordered_map<std::string, std::vector<size_t>> previous_by_matching_;
     std::vector<VersionDiffRow> version_diff_rows_;
     uint32_t previous_alias_count_ = 0;
     uint32_t migrated_aliases_ = 0;
+    uint32_t inferred_vtable_offset_ = 0;
+    uint32_t resolved_virtual_dispatches_ = 0;
     bool failed_ = false;
     DumpStats stats_{};
     uint32_t written_types_ = 0;
@@ -5011,11 +6345,12 @@ private:
 } // namespace
 
 bool validate_dump_runtime(const void *libunity_base,
-                           const std::vector<uint8_t> &metadata) {
+                           const std::vector<uint8_t> &metadata,
+                           const VersionProfile &profile) {
     if (!libunity_base) {
         return false;
     }
-    DumpGenerator generator(libunity_base, metadata, nullptr, {}, true);
+    DumpGenerator generator(libunity_base, metadata, nullptr, {}, profile, true);
     return generator.validate();
 }
 
@@ -5024,6 +6359,7 @@ bool generate_dump_cs(const void *libunity_base,
                       const char *libunity_path,
                       const char *game_data_dir,
                       const std::string &previous_alias_map,
+                      const VersionProfile &profile,
                       DumpResult &result) {
     if (!libunity_base || !libunity_path || !game_data_dir) {
         return false;
@@ -5034,10 +6370,16 @@ bool generate_dump_cs(const void *libunity_base,
     const std::string aliases_path = files_dir + "deobfuscation-map.csv";
     const std::string xrefs_path = files_dir + "semantic-xrefs.csv";
     const std::string version_diff_path = files_dir + "version-diff.csv";
-    LOGI("Generating canonical, readable, semantic, and versioned outputs");
-    DumpGenerator generator(libunity_base, metadata, libunity_path, previous_alias_map, false);
+    const std::string event_di_graph_path = files_dir + "event-di-graph.csv";
+    const std::string native_symbols_path = files_dir + "native-symbols.csv";
+    const std::string ida_import_path = files_dir + "ida-import.py";
+    const std::string ghidra_import_path = files_dir + "ghidra-import.py";
+    LOGI("Generating canonical, semantic, graph, and disassembler outputs");
+    DumpGenerator generator(libunity_base, metadata, libunity_path, previous_alias_map,
+                            profile, false);
     return generator.generate(path, readable_path, aliases_path, xrefs_path,
-                              version_diff_path, result);
+                              version_diff_path, event_di_graph_path, native_symbols_path,
+                              ida_import_path, ghidra_import_path, result);
 }
 
 } // namespace standoff2
