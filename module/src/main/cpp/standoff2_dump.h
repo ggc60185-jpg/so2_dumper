@@ -29,6 +29,14 @@ struct DumpResult {
     uint32_t aliases = 0;
     uint64_t aliases_size = 0;
     std::string aliases_sha256;
+    uint32_t semantic_xrefs = 0;
+    uint64_t semantic_xrefs_size = 0;
+    std::string semantic_xrefs_sha256;
+    uint32_t version_diff_rows = 0;
+    uint64_t version_diff_size = 0;
+    std::string version_diff_sha256;
+    uint32_t previous_aliases = 0;
+    uint32_t migrated_aliases = 0;
 };
 
 bool validate_dump_runtime(const void *libunity_base,
@@ -36,7 +44,9 @@ bool validate_dump_runtime(const void *libunity_base,
 
 bool generate_dump_cs(const void *libunity_base,
                       const std::vector<uint8_t> &metadata,
+                      const char *libunity_path,
                       const char *game_data_dir,
+                      const std::string &previous_alias_map,
                       DumpResult &result);
 
 } // namespace standoff2

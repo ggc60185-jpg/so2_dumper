@@ -3,7 +3,7 @@ ext {
     magiskModuleId = "so2_dumper"
     moduleName = "so2_dumper"
     moduleAuthor = "kvuco"
-    moduleDescription = "Deterministic canonical and readable IL2CPP dumps for com.axlebolt.standoff2."
-    moduleVersion = "v1.4.0"
-    moduleVersionCode = 5
+    moduleDescription = "Semantic IL2CPP dumps and cross-version aliases for com.axlebolt.standoff2."
+    moduleVersion = "v1.5.0"
+    moduleVersionCode = 6
 }

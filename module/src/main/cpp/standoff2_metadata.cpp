@@ -38,15 +38,10 @@ constexpr char kExpectedMetadataSha256[] =
         "4d7051dae8ef04b372473294983bc5d5e36b0f1d42d86bfd4b244ac5effb5e78";
 constexpr uint64_t kExpectedDumpSize = 41732992;
 constexpr char kExpectedDumpSha256[] =
-        "bd9d6cacf5b92c62ed6e0845463239195eb95f8cfd307933cb50008384776d7c";
-constexpr uint64_t kExpectedReadableDumpSize = 42209966;
-constexpr char kExpectedReadableDumpSha256[] =
-        "431f10434621cabc54d0d830b5b9889c9ecdf6be6bc353116302483ea0ea49b7";
+        "09289680f029878023a6aeed0b55a0a98b2a1cbc6f9bdc1047024eaf1ae32afb";
 constexpr uint32_t kExpectedStructuralAliases = 107506;
-constexpr uint64_t kExpectedAliasMapSize = 27173921;
-constexpr char kExpectedAliasMapSha256[] =
-        "6770faaae2e26b9f4571237c3bfc4f6e2fdc92164c9d060a70ef386625823a30";
-constexpr char kModuleVersion[] = "v1.4.0";
+constexpr char kModuleVersion[] = "v1.5.0";
+constexpr uint64_t kMaxPreviousAliasMapSize = 64ULL * 1024ULL * 1024ULL;
 constexpr uint32_t kExpectedTypes = 32644;
 constexpr uint32_t kExpectedMethods = 194219;
 constexpr uint32_t kExpectedFields = 119744;
@@ -81,6 +76,8 @@ struct OutputPaths {
               dump(files_dir + "dump.cs"),
               readable_dump(files_dir + "dump-readable.cs"),
               aliases(files_dir + "deobfuscation-map.csv"),
+              semantic_xrefs(files_dir + "semantic-xrefs.csv"),
+              version_diff(files_dir + "version-diff.csv"),
               info(files_dir + "so2-dump-info.txt"),
               error(files_dir + "so2-dump-error.txt"),
               force(files_dir + "so2-force-redump") {
@@ -91,6 +88,8 @@ struct OutputPaths {
     std::string dump;
     std::string readable_dump;
     std::string aliases;
+    std::string semantic_xrefs;
+    std::string version_diff;
     std::string info;
     std::string error;
     std::string force;
@@ -117,6 +116,8 @@ void cleanup_temporary_outputs(const OutputPaths &paths) {
     remove_file(paths.dump + ".tmp");
     remove_file(paths.readable_dump + ".tmp");
     remove_file(paths.aliases + ".tmp");
+    remove_file(paths.semantic_xrefs + ".tmp");
+    remove_file(paths.version_diff + ".tmp");
     remove_file(paths.info + ".tmp");
     remove_file(paths.error + ".tmp");
 }
@@ -127,6 +128,8 @@ void cleanup_all_outputs(const OutputPaths &paths) {
     remove_file(paths.dump);
     remove_file(paths.readable_dump);
     remove_file(paths.aliases);
+    remove_file(paths.semantic_xrefs);
+    remove_file(paths.version_diff);
     remove_file(paths.info);
 }
 
@@ -221,13 +224,24 @@ bool regular_file_identity(const std::string &path, FileIdentity &identity) {
     return true;
 }
 
-bool regular_file_size(const std::string &path, uint64_t &size) {
+bool read_file_limited(const std::string &path, uint64_t maximum_size, std::string &data) {
+    data.clear();
     FileIdentity identity{};
-    if (!regular_file_identity(path, identity)) {
+    if (!regular_file_identity(path, identity) || identity.size > maximum_size) {
         return false;
     }
-    size = identity.size;
-    return true;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input || input.tellg() < 0 ||
+        static_cast<uint64_t>(input.tellg()) != identity.size) {
+        return false;
+    }
+    data.resize(static_cast<size_t>(identity.size));
+    input.seekg(0);
+    if (!data.empty()) {
+        input.read(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    return input.good() || (input.eof() && input.gcount() ==
+                            static_cast<std::streamsize>(data.size()));
 }
 
 bool value_is(const std::unordered_map<std::string, std::string> &values,
@@ -245,14 +259,28 @@ bool number_is(const std::unordered_map<std::string, std::string> &values,
     return value != values.end() && parse_uint64(value->second, parsed) && parsed == expected;
 }
 
-bool recorded_size_matches(const std::unordered_map<std::string, std::string> &values,
-                           const char *key,
-                           const std::string &path) {
+bool number_at_least(const std::unordered_map<std::string, std::string> &values,
+                     const char *key, uint64_t minimum) {
     const auto value = values.find(key);
-    uint64_t recorded = 0;
-    uint64_t actual = 0;
-    return value != values.end() && parse_uint64(value->second, recorded) &&
-           regular_file_size(path, actual) && actual == recorded;
+    uint64_t parsed = 0;
+    return value != values.end() && parse_uint64(value->second, parsed) && parsed >= minimum;
+}
+
+bool recorded_hash_matches(const std::unordered_map<std::string, std::string> &values,
+                           const char *size_key, const char *hash_key,
+                           const std::string &path) {
+    const auto size_value = values.find(size_key);
+    const auto hash_value = values.find(hash_key);
+    uint64_t recorded_size = 0;
+    if (size_value == values.end() || hash_value == values.end() ||
+        hash_value->second.size() != 64 ||
+        !parse_uint64(size_value->second, recorded_size)) {
+        return false;
+    }
+    std::string actual_hash;
+    uint64_t actual_size = 0;
+    return sha256_file(path, actual_hash, actual_size) && actual_size == recorded_size &&
+           actual_hash == hash_value->second;
 }
 
 bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
@@ -281,11 +309,17 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
         !number_is(values, "dump_cs_size", kExpectedDumpSize) ||
         !value_is(values, "dump_cs_sha256", kExpectedDumpSha256) ||
         !value_is(values, "readable_dump", paths.readable_dump) ||
-        !number_is(values, "readable_dump_size", kExpectedReadableDumpSize) ||
-        !value_is(values, "readable_dump_sha256", kExpectedReadableDumpSha256) ||
+        !number_at_least(values, "readable_dump_size", 1) ||
         !value_is(values, "deobfuscation_map", paths.aliases) ||
-        !number_is(values, "deobfuscation_map_size", kExpectedAliasMapSize) ||
-        !value_is(values, "deobfuscation_map_sha256", kExpectedAliasMapSha256) ||
+        !number_at_least(values, "deobfuscation_map_size", 1) ||
+        !value_is(values, "semantic_xrefs", paths.semantic_xrefs) ||
+        !number_at_least(values, "semantic_xrefs_size", 1) ||
+        !number_at_least(values, "semantic_xrefs_count", 1) ||
+        !value_is(values, "version_diff", paths.version_diff) ||
+        !number_at_least(values, "version_diff_size", 1) ||
+        !number_at_least(values, "version_diff_rows", 0) ||
+        !number_at_least(values, "previous_aliases", 0) ||
+        !number_at_least(values, "migrated_aliases", 0) ||
         !number_is(values, "structural_aliases", kExpectedStructuralAliases) ||
         !number_is(values, "types", kExpectedTypes) ||
         !number_is(values, "methods", kExpectedMethods) ||
@@ -298,10 +332,16 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
         !value_is(values, "complete", "true")) {
         return false;
     }
-    return recorded_size_matches(values, "metadata_size", paths.metadata) &&
-           recorded_size_matches(values, "dump_cs_size", paths.dump) &&
-           recorded_size_matches(values, "readable_dump_size", paths.readable_dump) &&
-           recorded_size_matches(values, "deobfuscation_map_size", paths.aliases);
+    return recorded_hash_matches(values, "metadata_size", "metadata_sha256", paths.metadata) &&
+           recorded_hash_matches(values, "dump_cs_size", "dump_cs_sha256", paths.dump) &&
+           recorded_hash_matches(values, "readable_dump_size", "readable_dump_sha256",
+                                 paths.readable_dump) &&
+           recorded_hash_matches(values, "deobfuscation_map_size", "deobfuscation_map_sha256",
+                                 paths.aliases) &&
+           recorded_hash_matches(values, "semantic_xrefs_size", "semantic_xrefs_sha256",
+                                 paths.semantic_xrefs) &&
+           recorded_hash_matches(values, "version_diff_size", "version_diff_sha256",
+                                 paths.version_diff);
 }
 
 uint16_t read_u16(const uint8_t *data, size_t offset) {
@@ -559,6 +599,11 @@ bool dump_protected_metadata(const void *libunity_base,
     }
 
     const bool preserve_verified_outputs = force_redump && cache_valid;
+    std::string previous_alias_map;
+    if (read_file_limited(paths.aliases, kMaxPreviousAliasMapSize, previous_alias_map)) {
+        LOGI("Loaded previous alias map for cross-version migration: %zu bytes",
+             previous_alias_map.size());
+    }
     LOGI("Output cache miss; generating verified outputs");
     if (preserve_verified_outputs) {
         LOGI("Keeping previous verified outputs until force-redump succeeds");
@@ -640,23 +685,28 @@ bool dump_protected_metadata(const void *libunity_base,
     }
 
     DumpResult result{};
-    if (!generate_dump_cs(libunity_base, metadata, game_data_dir, result)) {
+    if (!generate_dump_cs(libunity_base, metadata, libunity_path, game_data_dir,
+                          previous_alias_map, result)) {
         LOGE("Failed generating %s", paths.dump.c_str());
         return fail("dump_generation_failed",
-                    "Failed generating canonical dump, readable dump, or alias map");
+                    "Failed generating dump, aliases, semantic xrefs, or version diff");
     }
     if (result.dump_size != kExpectedDumpSize ||
         result.dump_sha256 != kExpectedDumpSha256 ||
-        result.readable_dump_size != kExpectedReadableDumpSize ||
-        result.readable_dump_sha256 != kExpectedReadableDumpSha256 ||
+        result.readable_dump_size == 0 || result.readable_dump_sha256.empty() ||
         result.aliases != kExpectedStructuralAliases ||
-        result.aliases_size != kExpectedAliasMapSize ||
-        result.aliases_sha256 != kExpectedAliasMapSha256) {
+        result.aliases_size == 0 || result.aliases_sha256.empty() ||
+        result.semantic_xrefs == 0 || result.semantic_xrefs_size == 0 ||
+        result.semantic_xrefs_sha256.empty() || result.version_diff_size == 0 ||
+        result.version_diff_sha256.empty()) {
         std::ostringstream message;
         message << "Generated output fingerprint mismatch: dump=" << result.dump_size << '/'
                 << result.dump_sha256 << " readable=" << result.readable_dump_size << '/'
                 << result.readable_dump_sha256 << " aliases=" << result.aliases << '/'
-                << result.aliases_size << '/' << result.aliases_sha256;
+                << result.aliases_size << '/' << result.aliases_sha256 << " xrefs="
+                << result.semantic_xrefs << '/' << result.semantic_xrefs_size << '/'
+                << result.semantic_xrefs_sha256 << " diff=" << result.version_diff_rows << '/'
+                << result.version_diff_size << '/' << result.version_diff_sha256;
         LOGE("%s", message.str().c_str());
         return fail("output_fingerprint_mismatch", message.str());
     }
@@ -694,9 +744,20 @@ bool dump_protected_metadata(const void *libunity_base,
          << "deobfuscation_map=" << paths.aliases << "\n"
          << "deobfuscation_map_size=" << result.aliases_size << "\n"
          << "deobfuscation_map_sha256=" << result.aliases_sha256 << "\n"
+         << "semantic_xrefs=" << paths.semantic_xrefs << "\n"
+         << "semantic_xrefs_count=" << result.semantic_xrefs << "\n"
+         << "semantic_xrefs_size=" << result.semantic_xrefs_size << "\n"
+         << "semantic_xrefs_sha256=" << result.semantic_xrefs_sha256 << "\n"
+         << "version_diff=" << paths.version_diff << "\n"
+         << "version_diff_rows=" << result.version_diff_rows << "\n"
+         << "version_diff_size=" << result.version_diff_size << "\n"
+         << "version_diff_sha256=" << result.version_diff_sha256 << "\n"
+         << "previous_aliases=" << result.previous_aliases << "\n"
+         << "migrated_aliases=" << result.migrated_aliases << "\n"
          << "structural_aliases=" << result.aliases << "\n"
          << "obfuscation_pattern=15-uppercase-A-through-H-with-compiler-wrappers\n"
-         << "alias_confidence=exact,inherited,structural,guess\n"
+         << "alias_confidence=exact,inherited,semantic,structural,guess\n"
+         << "semantic_analysis=attributes,arm64-call-graph,string-xrefs,field-access\n"
          << "structural_fingerprint=sha256-96\n"
          << "types=" << result.stats.types << "\n"
          << "methods=" << result.stats.methods << "\n"
@@ -717,9 +778,11 @@ bool dump_protected_metadata(const void *libunity_base,
         LOGW("Cannot consume successful force-redump marker %s", paths.force.c_str());
     }
     remove_file(paths.error);
-    LOGI("so2_dumper wrote verified outputs: metadata=%zu dump=%llu readable=%llu aliases=%u",
+    LOGI("so2_dumper wrote verified outputs: metadata=%zu dump=%llu readable=%llu aliases=%u "
+         "xrefs=%u diff=%u",
          metadata.size(), static_cast<unsigned long long>(result.dump_size),
-         static_cast<unsigned long long>(result.readable_dump_size), result.aliases);
+         static_cast<unsigned long long>(result.readable_dump_size), result.aliases,
+         result.semantic_xrefs, result.version_diff_rows);
     return true;
 }
 
