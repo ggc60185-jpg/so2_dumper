@@ -43,6 +43,13 @@ constexpr uint32_t kExpectedParameterDefaultCount = 4510;
 constexpr uint32_t kExpectedGenericConstraintCount = 2447;
 constexpr uint32_t kExpectedFieldOffsetCount = 32644;
 constexpr uint32_t kExpectedCodeGenModuleCount = 338;
+constexpr uint64_t kExpectedDumpSize = 41732992;
+constexpr char kExpectedDumpSha256[] =
+        "81dae03d426bee818b995facf6524bf5ef510c7e73a0330f9c2feea6426a6ca4";
+constexpr uint32_t kExpectedStructuralAliasCount = 95592;
+constexpr uint64_t kExpectedAliasMapSize = 18678516;
+constexpr char kExpectedAliasMapSha256[] =
+        "0d2fb9a046fe6b0cc277046b384fb7ae13e09be5493fd92affbcabf21baac924";
 
 constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
 constexpr uint32_t kMetadataVersion = 39;
@@ -575,6 +582,9 @@ public:
                  path.c_str(), written_types_, written_methods_, stream_ok ? "ok" : "failed");
             return false;
         }
+        result.stats = stats_;
+        result.dump_size = size;
+        result.dump_sha256 = std::move(digest);
         const std::string temporary_aliases_path = aliases_path + ".tmp";
         std::remove(temporary_aliases_path.c_str());
         if (!write_alias_map(temporary_aliases_path, result)) {
@@ -582,22 +592,28 @@ public:
             std::remove(temporary_aliases_path.c_str());
             return false;
         }
-        if (std::rename(temporary_path.c_str(), path.c_str()) != 0) {
+        if (result.dump_size != kExpectedDumpSize ||
+            result.dump_sha256 != kExpectedDumpSha256 ||
+            result.aliases != kExpectedStructuralAliasCount ||
+            result.aliases_size != kExpectedAliasMapSize ||
+            result.aliases_sha256 != kExpectedAliasMapSha256) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
-            LOGE("Cannot move generated dump to %s", path.c_str());
+            LOGE("Generated output fingerprints do not match the supported build");
             return false;
         }
         if (std::rename(temporary_aliases_path.c_str(), aliases_path.c_str()) != 0) {
-            std::remove(path.c_str());
+            std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
             LOGE("Cannot move generated alias map to %s", aliases_path.c_str());
             return false;
         }
+        if (std::rename(temporary_path.c_str(), path.c_str()) != 0) {
+            std::remove(temporary_path.c_str());
+            LOGE("Cannot move generated dump to %s", path.c_str());
+            return false;
+        }
 
-        result.stats = stats_;
-        result.dump_size = size;
-        result.dump_sha256 = std::move(digest);
         LOGI("Generated dump.cs: %u types, %u methods, %u fields, %u properties, %u events",
              result.stats.types, result.stats.methods, result.stats.fields,
              result.stats.properties, result.stats.events);

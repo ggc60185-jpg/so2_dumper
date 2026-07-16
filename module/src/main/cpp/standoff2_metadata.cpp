@@ -52,7 +52,11 @@ constexpr uint32_t kExpectedEvents = 653;
 constexpr uint32_t kExpectedFieldDefaults = 29489;
 constexpr uint32_t kExpectedParameterDefaults = 4510;
 constexpr uint32_t kExpectedGenericConstraints = 2447;
+#if defined(SO2_DUMPER_HOST_TEST)
+constexpr uint32_t kRuntimeReadyAttempts = 2;
+#else
 constexpr uint32_t kRuntimeReadyAttempts = 120;
+#endif
 constexpr useconds_t kRuntimeReadyDelayUs = 250000;
 
 using Transform = void (*)(const uint8_t *, uint8_t *);
@@ -142,8 +146,13 @@ bool write_atomic(const std::string &path, const std::string &data) {
 
 bool fail_with_report(const OutputPaths &paths,
                       const char *code,
-                      const std::string &message) {
-    cleanup_all_outputs(paths);
+                      const std::string &message,
+                      bool preserve_verified_outputs) {
+    if (preserve_verified_outputs) {
+        cleanup_temporary_outputs(paths);
+    } else {
+        cleanup_all_outputs(paths);
+    }
     std::ostringstream report;
     report << "project=so2_dumper\n"
            << "module_version=" << kModuleVersion << "\n"
@@ -529,40 +538,44 @@ bool dump_protected_metadata(const void *libunity_base,
     const OutputPaths paths(game_data_dir);
     cleanup_temporary_outputs(paths);
     const bool force_redump = access(paths.force.c_str(), F_OK) == 0;
+    const bool cache_valid = cached_outputs_valid(paths, libunity_path);
     if (force_redump) {
-        if (std::remove(paths.force.c_str()) != 0) {
-            LOGW("Cannot consume force-redump marker %s", paths.force.c_str());
-        }
         LOGI("Force-redump marker detected; bypassing output cache");
-    } else if (cached_outputs_valid(paths, libunity_path)) {
+    } else if (cache_valid) {
         remove_file(paths.error);
         LOGI("Verified output cache hit; skipping libunity hashing and dump generation");
         return true;
     }
 
+    const bool preserve_verified_outputs = force_redump && cache_valid;
     LOGI("Output cache miss; generating verified outputs");
-    cleanup_all_outputs(paths);
+    if (preserve_verified_outputs) {
+        LOGI("Keeping previous verified outputs until force-redump succeeds");
+    } else {
+        cleanup_all_outputs(paths);
+    }
     remove_file(paths.error);
+    const auto fail = [&paths, preserve_verified_outputs](
+            const char *code, const std::string &message) {
+        return fail_with_report(paths, code, message, preserve_verified_outputs);
+    };
 
     FileIdentity libunity_before{};
     if (!regular_file_identity(libunity_path, libunity_before)) {
         LOGE("Cannot stat %s", libunity_path);
-        return fail_with_report(paths, "libunity_stat_failed",
-                                std::string("Cannot stat ") + libunity_path);
+        return fail("libunity_stat_failed", std::string("Cannot stat ") + libunity_path);
     }
     std::string libunity_digest;
     uint64_t libunity_size = 0;
     if (!sha256_file(libunity_path, libunity_digest, libunity_size)) {
         LOGE("Cannot fingerprint %s", libunity_path);
-        return fail_with_report(paths, "libunity_read_failed",
-                                std::string("Cannot fingerprint ") + libunity_path);
+        return fail("libunity_read_failed", std::string("Cannot fingerprint ") + libunity_path);
     }
     FileIdentity libunity_identity{};
     if (!regular_file_identity(libunity_path, libunity_identity) ||
         !(libunity_identity == libunity_before) || libunity_identity.size != libunity_size) {
         LOGE("libunity changed while it was being fingerprinted");
-        return fail_with_report(paths, "libunity_changed",
-                                "libunity changed while it was being fingerprinted");
+        return fail("libunity_changed", "libunity changed while it was being fingerprinted");
     }
     if (libunity_size != kExpectedLibunitySize ||
         libunity_digest != kExpectedLibunitySha256) {
@@ -571,15 +584,15 @@ bool dump_protected_metadata(const void *libunity_base,
         std::ostringstream message;
         message << "Unsupported libunity fingerprint: size=" << libunity_size
                 << " sha256=" << libunity_digest;
-        return fail_with_report(paths, "unsupported_libunity", message.str());
+        return fail("unsupported_libunity", message.str());
     }
     LOGI("Verified Standoff 2 0.39.2 libunity fingerprint");
 
     std::vector<uint8_t> metadata;
     if (!rebuild(static_cast<const uint8_t *>(libunity_base), metadata)) {
         LOGW("libunity does not match supported Standoff 2 Unity 6000.3.13f1_patched layout");
-        return fail_with_report(paths, "unsupported_metadata_layout",
-                                "Protected metadata layout does not match the supported build");
+        return fail("unsupported_metadata_layout",
+                    "Protected metadata layout does not match the supported build");
     }
     const std::string metadata_digest = sha256(metadata.data(), metadata.size());
     if (metadata.size() != kExpectedOutputSize || metadata_digest != kExpectedMetadataSha256) {
@@ -588,7 +601,7 @@ bool dump_protected_metadata(const void *libunity_base,
         std::ostringstream message;
         message << "Rebuilt metadata fingerprint mismatch: size=" << metadata.size()
                 << " sha256=" << metadata_digest;
-        return fail_with_report(paths, "metadata_fingerprint_mismatch", message.str());
+        return fail("metadata_fingerprint_mismatch", message.str());
     }
 
     bool runtime_ready = false;
@@ -606,22 +619,20 @@ bool dump_protected_metadata(const void *libunity_base,
     }
     if (!runtime_ready) {
         LOGE("Unity runtime did not become ready within 30 seconds");
-        return fail_with_report(paths, "runtime_not_ready",
-                                "Unity runtime did not become ready within 30 seconds");
+        return fail("runtime_not_ready", "Unity runtime did not become ready within 30 seconds");
     }
     LOGI("Unity runtime ready after %u check(s)", runtime_checks);
 
     if (!write_atomic(paths.metadata, metadata.data(), metadata.size())) {
         LOGE("Failed atomically writing %s", paths.metadata.c_str());
-        return fail_with_report(paths, "metadata_write_failed",
-                                std::string("Failed writing ") + paths.metadata);
+        return fail("metadata_write_failed", std::string("Failed writing ") + paths.metadata);
     }
 
     DumpResult result{};
     if (!generate_dump_cs(libunity_base, metadata, game_data_dir, result)) {
         LOGE("Failed generating %s", paths.dump.c_str());
-        return fail_with_report(paths, "dump_generation_failed",
-                                "Failed generating dump.cs or structural alias map");
+        return fail("dump_generation_failed",
+                    "Failed generating dump.cs or structural alias map");
     }
     if (result.dump_size != kExpectedDumpSize ||
         result.dump_sha256 != kExpectedDumpSha256 ||
@@ -633,7 +644,7 @@ bool dump_protected_metadata(const void *libunity_base,
                 << result.dump_sha256 << " aliases=" << result.aliases << '/'
                 << result.aliases_size << '/' << result.aliases_sha256;
         LOGE("%s", message.str().c_str());
-        return fail_with_report(paths, "output_fingerprint_mismatch", message.str());
+        return fail("output_fingerprint_mismatch", message.str());
     }
 
     std::ostringstream info;
@@ -681,10 +692,12 @@ bool dump_protected_metadata(const void *libunity_base,
          << "complete=true\n";
     if (!write_atomic(paths.info, info.str())) {
         LOGE("Failed atomically writing %s", paths.info.c_str());
-        return fail_with_report(paths, "info_write_failed",
-                                std::string("Failed writing ") + paths.info);
+        return fail("info_write_failed", std::string("Failed writing ") + paths.info);
     }
 
+    if (force_redump && std::remove(paths.force.c_str()) != 0 && errno != ENOENT) {
+        LOGW("Cannot consume successful force-redump marker %s", paths.force.c_str());
+    }
     remove_file(paths.error);
     LOGI("so2_dumper wrote verified outputs: metadata=%zu bytes dump.cs=%llu bytes aliases=%u",
          metadata.size(), static_cast<unsigned long long>(result.dump_size), result.aliases);
