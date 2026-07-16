@@ -22,6 +22,7 @@
 namespace {
 
 constexpr int kTriggerWaitAttempts = 30;
+constexpr unsigned int kRuntimeSettleSeconds = 5;
 
 } // namespace
 
@@ -39,6 +40,10 @@ void hack_start(const char *game_data_dir) {
         return;
     }
 
+    LOGI("%s loaded; waiting %u seconds for the Unity runtime",
+         kTargetLibraryName, kRuntimeSettleSeconds);
+    sleep(kRuntimeSettleSeconds);
+
     xdl_info_t trigger_info{};
     bool dumped = false;
     if (xdl_info(trigger_handle, XDL_DI_DLINFO, &trigger_info) == 0) {
@@ -52,7 +57,7 @@ void hack_start(const char *game_data_dir) {
     if (dumped) {
         LOGI("so2_dumper finished successfully");
     } else {
-        LOGE("Unsupported %s build; no output was written", kTargetPackageName);
+        LOGE("so2_dumper failed for %s; inspect logcat", kTargetPackageName);
     }
 }
 

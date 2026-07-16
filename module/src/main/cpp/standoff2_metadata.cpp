@@ -3,6 +3,7 @@
 #include "standoff2_metadata.h"
 
 #include "log.h"
+#include "standoff2_dump.h"
 
 #include <cstdint>
 #include <cstring>
@@ -295,6 +296,12 @@ bool dump_protected_metadata(const void *libunity_base,
         return false;
     }
 
+    const std::string dump_path = files_dir + "dump.cs";
+    if (!generate_dump_cs(libunity_base, metadata, game_data_dir)) {
+        LOGE("Failed generating %s", dump_path.c_str());
+        return false;
+    }
+
     const std::string info_path = files_dir + "so2-dump-info.txt";
     std::ofstream info_stream(info_path, std::ios::trunc);
     if (info_stream) {
@@ -302,6 +309,7 @@ bool dump_protected_metadata(const void *libunity_base,
                     << "unity=6000.3.13f1_patched\n"
                     << "metadata_version=39\n"
                     << "metadata=" << metadata_path << "\n"
+                    << "dump_cs=" << dump_path << "\n"
                     << "libunity=" << (libunity_path ? libunity_path : "libunity.so") << "\n"
                     << "project=so2_dumper\n"
                     << "author=kvuco\n";
