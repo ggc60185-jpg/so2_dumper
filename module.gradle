@@ -3,7 +3,7 @@ ext {
     magiskModuleId = "so2_dumper"
     moduleName = "so2_dumper"
     moduleAuthor = "kvuco"
-    moduleDescription = "Deterministic dump.cs generator for com.axlebolt.standoff2 (Unity 6000.3.13f1_patched)."
-    moduleVersion = "v1.2.0"
-    moduleVersionCode = 3
+    moduleDescription = "Cached deterministic dump.cs generator with structural aliases for com.axlebolt.standoff2."
+    moduleVersion = "v1.3.0"
+    moduleVersionCode = 4
 }

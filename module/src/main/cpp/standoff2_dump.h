@@ -4,6 +4,7 @@
 #define SO2_DUMPER_STANDOFF2_DUMP_H
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace standoff2 {
@@ -19,13 +20,22 @@ struct DumpStats {
     uint32_t generic_constraints = 0;
 };
 
+struct DumpResult {
+    DumpStats stats{};
+    uint64_t dump_size = 0;
+    std::string dump_sha256;
+    uint32_t aliases = 0;
+    uint64_t aliases_size = 0;
+    std::string aliases_sha256;
+};
+
 bool validate_dump_runtime(const void *libunity_base,
                            const std::vector<uint8_t> &metadata);
 
 bool generate_dump_cs(const void *libunity_base,
                       const std::vector<uint8_t> &metadata,
                       const char *game_data_dir,
-                      DumpStats &stats);
+                      DumpResult &result);
 
 } // namespace standoff2
 

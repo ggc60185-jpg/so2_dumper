@@ -8,11 +8,11 @@
 bash ./gradlew :module:assembleRelease
 ```
 
-Готовый Zygisk модуль появится в `out/so2_dumper-v1.2.0-release.zip`.
+Готовый Zygisk модуль появится в `out/so2_dumper-v1.3.0-release.zip`.
 
 ## Использование
 
-1. Установите `so2_dumper-v1.2.0-release.zip`.
+1. Установите `so2_dumper-v1.3.0-release.zip`.
 2. Запустите Standoff 2.
 
 Модуль создаст следующие файлы:
@@ -21,4 +21,12 @@ bash ./gradlew :module:assembleRelease
 /data/data/com.axlebolt.standoff2/files/global-metadata.dat
 /data/data/com.axlebolt.standoff2/files/so2-dump-info.txt
 /data/data/com.axlebolt.standoff2/files/dump.cs
+/data/data/com.axlebolt.standoff2/files/deobfuscation-map.csv
 ```
+
+`deobfuscation-map.csv` содержит стабильные структурные псевдонимы для
+обфусцированных типов и членов. Это не восстановленные исходные имена.
+
+Готовый результат используется повторно. Чтобы принудительно пересоздать его,
+создайте файл `so2-force-redump` в этой же папке перед запуском игры. При ошибке
+модуль запишет причину в `so2-dump-error.txt`.

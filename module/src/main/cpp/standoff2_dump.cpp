@@ -3,13 +3,16 @@
 #include "standoff2_dump.h"
 
 #include "log.h"
+#include "sha256.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -276,15 +279,145 @@ struct ModuleInfo {
     uintptr_t method_pointers;
 };
 
-class NullBuffer final : public std::streambuf {
+class ReadableMaps {
+public:
+    ReadableMaps(uintptr_t base, size_t span) {
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            unsigned long long start = 0;
+            unsigned long long end = 0;
+            char permissions[5]{};
+            if (std::sscanf(line.c_str(), "%llx-%llx %4s", &start, &end, permissions) != 3 ||
+                permissions[0] != 'r') {
+                continue;
+            }
+            const uintptr_t range_start = std::max(base, static_cast<uintptr_t>(start));
+            const uintptr_t range_end = std::min(base + span, static_cast<uintptr_t>(end));
+            if (range_start >= range_end) {
+                continue;
+            }
+            if (!ranges_.empty() && range_start <= ranges_.back().end) {
+                ranges_.back().end = std::max(ranges_.back().end, range_end);
+            } else {
+                ranges_.push_back({range_start, range_end});
+            }
+        }
+#if !defined(__ANDROID__)
+        // The production target exposes /proc/self/maps. The fixed-address host
+        // harness uses one mmap region on macOS, where procfs is unavailable.
+        if (ranges_.empty()) {
+            ranges_.push_back({base, base + span});
+        }
+#endif
+    }
+
+    bool valid() const {
+        return !ranges_.empty();
+    }
+
+    bool contains(uintptr_t address, size_t size) const {
+        if (!size || address > std::numeric_limits<uintptr_t>::max() - size) {
+            return false;
+        }
+        const auto found = std::upper_bound(
+                ranges_.begin(), ranges_.end(), address,
+                [](uintptr_t value, const Range &range) { return value < range.start; });
+        if (found == ranges_.begin()) {
+            return false;
+        }
+        const Range &range = *std::prev(found);
+        return address >= range.start && address + size <= range.end;
+    }
+
+private:
+    struct Range {
+        uintptr_t start;
+        uintptr_t end;
+    };
+
+    std::vector<Range> ranges_;
+};
+
+class HashingFileBuffer final : public std::streambuf {
+public:
+    bool open(const std::string &path) {
+        setp(buffer_.data(), buffer_.data() + buffer_.size());
+        return file_.open(path, std::ios::binary | std::ios::out | std::ios::trunc) != nullptr;
+    }
+
+    bool close(std::string &digest, uint64_t &size) {
+        if (sync() != 0 || file_.close() == nullptr) {
+            return false;
+        }
+        digest = hasher_.finish();
+        size = size_;
+        return true;
+    }
+
 protected:
-    std::streamsize xsputn(const char *, std::streamsize count) override {
+    std::streamsize xsputn(const char *data, std::streamsize count) override {
+        if (count <= 0) {
+            return 0;
+        }
+        const auto available = static_cast<std::streamsize>(epptr() - pptr());
+        if (count <= available) {
+            std::memcpy(pptr(), data, static_cast<size_t>(count));
+            pbump(static_cast<int>(count));
+            return count;
+        }
+        if (!flush_buffer()) {
+            return 0;
+        }
+        if (count >= static_cast<std::streamsize>(buffer_.size())) {
+            const std::streamsize written = file_.sputn(data, count);
+            if (written > 0) {
+                hasher_.update(reinterpret_cast<const uint8_t *>(data),
+                               static_cast<size_t>(written));
+                size_ += static_cast<uint64_t>(written);
+            }
+            return written;
+        }
+        std::memcpy(pptr(), data, static_cast<size_t>(count));
+        pbump(static_cast<int>(count));
         return count;
     }
 
     int_type overflow(int_type value) override {
+        if (!flush_buffer()) {
+            return traits_type::eof();
+        }
+        if (!traits_type::eq_int_type(value, traits_type::eof())) {
+            *pptr() = traits_type::to_char_type(value);
+            pbump(1);
+        }
         return traits_type::not_eof(value);
     }
+
+    int sync() override {
+        return flush_buffer() && file_.pubsync() == 0 ? 0 : -1;
+    }
+
+private:
+    bool flush_buffer() {
+        const std::streamsize count = pptr() - pbase();
+        if (count > 0) {
+            const std::streamsize written = file_.sputn(pbase(), count);
+            if (written != count) {
+                return false;
+            }
+            hasher_.update(reinterpret_cast<const uint8_t *>(pbase()),
+                           static_cast<size_t>(count));
+            size_ += static_cast<uint64_t>(count);
+        }
+        setp(buffer_.data(), buffer_.data() + buffer_.size());
+        return true;
+    }
+
+    std::filebuf file_;
+    std::array<char, 64 * 1024> buffer_{};
+    Sha256Hasher hasher_;
+    uint64_t size_ = 0;
 };
 
 class BlobReader {
@@ -378,6 +511,7 @@ public:
     DumpGenerator(const void *libunity_base, const std::vector<uint8_t> &metadata, bool quiet)
             : base_(reinterpret_cast<uintptr_t>(libunity_base)),
               metadata_(metadata),
+              readable_maps_(base_, kRuntimeImageSpan),
               quiet_(quiet) {
     }
 
@@ -385,45 +519,88 @@ public:
         if (!initialize()) {
             return false;
         }
-        NullBuffer buffer;
-        std::ostream output(&buffer);
-        return write_contents(output) && output && counts_valid();
+        for (uint32_t index = 0; index < type_count_; ++index) {
+            type_name(index);
+            if (failed_) {
+                return false;
+            }
+        }
+        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+            TypeDefinition definition{};
+            if (!read_type_definition(type_index, definition)) {
+                return false;
+            }
+            for (uint32_t local = 0; local < definition.field_count; ++local) {
+                FieldDefinition field{};
+                if (!read_field(static_cast<int64_t>(definition.field_start) + local, field) ||
+                    field.type_index < 0 || static_cast<uint32_t>(field.type_index) >= type_count_) {
+                    return false;
+                }
+                const RuntimeType runtime = runtime_type(static_cast<uint32_t>(field.type_index));
+                if ((runtime.attrs & kFieldLiteral) == 0) {
+                    field_offset(type_index, local, definition.is_value_type(),
+                                 (runtime.attrs & kStatic) != 0);
+                }
+                if (failed_) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
-    bool generate(const std::string &path, DumpStats &stats) {
+    bool generate(const std::string &path, const std::string &aliases_path, DumpResult &result) {
         if (!initialize()) {
             return false;
         }
 
         const std::string temporary_path = path + ".tmp";
         std::remove(temporary_path.c_str());
-        std::ofstream output(temporary_path, std::ios::binary | std::ios::trunc);
-        if (!output) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) {
             LOGE("Cannot open %s", temporary_path.c_str());
             return false;
         }
-        std::vector<char> stream_buffer(1024 * 1024);
-        output.rdbuf()->pubsetbuf(stream_buffer.data(),
-                                 static_cast<std::streamsize>(stream_buffer.size()));
+        std::ostream output(&buffer);
 
         const bool generated = write_contents(output);
         output.flush();
-        output.close();
-        if (!generated || !output || !counts_valid()) {
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (!generated || !stream_ok || !closed || !counts_valid()) {
             std::remove(temporary_path.c_str());
             LOGE("Failed while generating %s after %u types and %u methods (stream=%s)",
-                 path.c_str(), written_types_, written_methods_, output ? "ok" : "failed");
+                 path.c_str(), written_types_, written_methods_, stream_ok ? "ok" : "failed");
+            return false;
+        }
+        const std::string temporary_aliases_path = aliases_path + ".tmp";
+        std::remove(temporary_aliases_path.c_str());
+        if (!write_alias_map(temporary_aliases_path, result)) {
+            std::remove(temporary_path.c_str());
+            std::remove(temporary_aliases_path.c_str());
             return false;
         }
         if (std::rename(temporary_path.c_str(), path.c_str()) != 0) {
             std::remove(temporary_path.c_str());
+            std::remove(temporary_aliases_path.c_str());
             LOGE("Cannot move generated dump to %s", path.c_str());
             return false;
         }
+        if (std::rename(temporary_aliases_path.c_str(), aliases_path.c_str()) != 0) {
+            std::remove(path.c_str());
+            std::remove(temporary_aliases_path.c_str());
+            LOGE("Cannot move generated alias map to %s", aliases_path.c_str());
+            return false;
+        }
 
-        stats = stats_;
+        result.stats = stats_;
+        result.dump_size = size;
+        result.dump_sha256 = std::move(digest);
         LOGI("Generated dump.cs: %u types, %u methods, %u fields, %u properties, %u events",
-             stats.types, stats.methods, stats.fields, stats.properties, stats.events);
+             result.stats.types, result.stats.methods, result.stats.fields,
+             result.stats.properties, result.stats.events);
         return true;
     }
 
@@ -465,7 +642,7 @@ private:
     static constexpr uint16_t kGenericDefaultConstructor = 0x0010;
 
     bool write_contents(std::ostream &output) {
-        output << "// so2_dumper v1.2.0\n"
+        output << "// so2_dumper v1.3.0\n"
                << "// Address mode: ELF-relative (ASLR-independent)\n\n";
 
         for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
@@ -537,11 +714,13 @@ private:
 
     bool address_valid(uintptr_t address, size_t size) const {
         return address >= base_ && size <= kRuntimeImageSpan &&
-               address - base_ <= kRuntimeImageSpan - size;
+               address - base_ <= kRuntimeImageSpan - size &&
+               readable_maps_.contains(address, size);
     }
 
     bool initialize() {
-        if (sizeof(void *) != sizeof(uint64_t) || !base_ || !metadata_.valid() ||
+        if (sizeof(void *) != sizeof(uint64_t) || !base_ || !readable_maps_.valid() ||
+            !metadata_.valid() ||
             metadata_.count(kTypeDefinitions) != kExpectedTypeDefinitionCount ||
             metadata_.count(kMethods) != kExpectedMethodCount ||
             metadata_.count(kFields) != kExpectedFieldCount ||
@@ -1332,6 +1511,427 @@ private:
         return !failed_;
     }
 
+    static bool is_obfuscated_name(std::string_view name) {
+        if (name.size() != 15) {
+            return false;
+        }
+        return std::all_of(name.begin(), name.end(),
+                           [](char value) { return value >= 'A' && value <= 'H'; });
+    }
+
+    static std::string accessor_alias_prefix(std::string_view name) {
+        if (is_obfuscated_name(name)) {
+            return "Method";
+        }
+        for (const auto &[prefix, alias] : {
+                std::pair<std::string_view, std::string_view>{"get_", "Getter"},
+                {"set_", "Setter"}, {"add_", "EventAdd"}, {"remove_", "EventRemove"},
+                {"raise_", "EventRaise"},
+        }) {
+            if (name.size() > prefix.size() && name.substr(0, prefix.size()) == prefix &&
+                is_obfuscated_name(name.substr(prefix.size()))) {
+                return std::string(alias);
+            }
+        }
+        return {};
+    }
+
+    static std::string csv_escape(std::string_view value) {
+        std::string result;
+        result.reserve(value.size() + 2);
+        result += '"';
+        for (const char character : value) {
+            if (character == '"') {
+                result += "\"\"";
+            } else if (character == '\r' || character == '\n') {
+                result += ' ';
+            } else {
+                result += character;
+            }
+        }
+        result += '"';
+        return result;
+    }
+
+    static std::string alias_index(uint32_t index) {
+        std::ostringstream output;
+        output << std::hex << std::uppercase << std::setw(6) << std::setfill('0') << index;
+        return output.str();
+    }
+
+    static std::string alias_component(std::string_view value, std::string_view fallback) {
+        const size_t generic = value.find('<');
+        if (generic != std::string_view::npos) {
+            value = value.substr(0, generic);
+        }
+        const size_t separator = value.find_last_of(".+/");
+        if (separator != std::string_view::npos) {
+            value.remove_prefix(separator + 1);
+        }
+        if (is_obfuscated_name(value) || value == "object" || value.empty()) {
+            return std::string(fallback);
+        }
+        std::string result;
+        for (const char character : value) {
+            if ((character >= 'A' && character <= 'Z') ||
+                (character >= 'a' && character <= 'z') ||
+                (character >= '0' && character <= '9')) {
+                result += character;
+            } else if (!result.empty() && result.back() != '_') {
+                result += '_';
+            }
+            if (result.size() == 32) {
+                break;
+            }
+        }
+        return result.empty() ? std::string(fallback) : result;
+    }
+
+    static std::string alias_key(std::string_view value) {
+        const size_t generic = value.find('<');
+        if (generic != std::string_view::npos) {
+            value = value.substr(0, generic);
+        }
+        const size_t separator = value.find_last_of(".+/");
+        if (separator != std::string_view::npos) {
+            value.remove_prefix(separator + 1);
+        }
+        if (value.size() >= 15 && is_obfuscated_name(value.substr(0, 15))) {
+            value = value.substr(0, 15);
+        }
+        return std::string(value);
+    }
+
+    static std::string hex_value(uint64_t value, bool available = true) {
+        if (!available) {
+            return "-1";
+        }
+        std::ostringstream output;
+        output << "0x" << std::hex << std::uppercase << value;
+        return output.str();
+    }
+
+    static void write_alias_row(std::ostream &output, std::string_view kind, uint32_t index,
+                                std::string_view image, std::string_view owner,
+                                std::string_view owner_alias, uint32_t token,
+                                std::string_view rva, std::string_view original,
+                                std::string_view alias, std::string_view details) {
+        output << csv_escape(kind) << ',' << index << ',' << csv_escape(image) << ','
+               << csv_escape(owner) << ',' << csv_escape(owner_alias) << ','
+               << csv_escape(hex_value(token)) << ',' << csv_escape(rva) << ','
+               << csv_escape(original) << ',' << csv_escape(alias) << ','
+               << csv_escape("structural") << ',' << csv_escape(details) << '\n';
+    }
+
+    std::string type_alias(const TypeDefinition &definition, uint32_t type_index) {
+        std::string category;
+        if ((definition.flags & kTypeInterface) != 0) {
+            category = "Interface";
+        } else if (definition.is_enum()) {
+            category = "Enum";
+        } else if (definition.is_value_type()) {
+            category = "Struct";
+        } else if (definition.parent_index >= 0 &&
+                   static_cast<uint32_t>(definition.parent_index) < type_count_) {
+            category = alias_component(type_name(static_cast<uint32_t>(definition.parent_index)),
+                                       "Class");
+        } else {
+            category = "Class";
+        }
+        return category + '_' + alias_index(type_index);
+    }
+
+    bool write_alias_map(const std::string &temporary_path, DumpResult &result) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) {
+            LOGE("Cannot open %s", temporary_path.c_str());
+            return false;
+        }
+        std::ostream output(&buffer);
+        output << "kind,index,image,owner,owner_alias,token,rva,original,alias,confidence,details\n";
+        uint32_t aliases = 0;
+
+        std::vector<std::string> aliases_by_runtime_type(type_count_);
+        std::unordered_map<std::string, std::string> aliases_by_original_name;
+        for (uint32_t type_index = 0;
+             type_index < kExpectedTypeDefinitionCount && !failed_;
+             ++type_index) {
+            TypeDefinition definition{};
+            if (!read_type_definition(type_index, definition) ||
+                definition.byval_type_index < 0 ||
+                static_cast<uint32_t>(definition.byval_type_index) >= type_count_) {
+                failed_ = true;
+                break;
+            }
+            if (is_obfuscated_name(metadata_.string(definition.name_index))) {
+                const std::string alias = type_alias(definition, type_index);
+                aliases_by_runtime_type[static_cast<uint32_t>(definition.byval_type_index)] = alias;
+                aliases_by_original_name.emplace(
+                        std::string(metadata_.string(definition.name_index)), alias);
+            }
+        }
+        const auto type_component = [this, &aliases_by_runtime_type, &aliases_by_original_name](
+                uint32_t runtime_type_index, std::string_view fallback) {
+            if (runtime_type_index < aliases_by_runtime_type.size() &&
+                !aliases_by_runtime_type[runtime_type_index].empty()) {
+                return aliases_by_runtime_type[runtime_type_index];
+            }
+            const std::string runtime_name = type_name(runtime_type_index);
+            const auto structural = aliases_by_original_name.find(alias_key(runtime_name));
+            if (structural != aliases_by_original_name.end()) {
+                return structural->second;
+            }
+            return alias_component(runtime_name, fallback);
+        };
+
+        for (uint32_t image_index = 0;
+             !failed_ && image_index < metadata_.count(kImages);
+             ++image_index) {
+            ImageDefinition image{};
+            if (!read_image(image_index, image)) {
+                failed_ = true;
+                break;
+            }
+            const std::string image_name(metadata_.string(image.name_index));
+            const auto module = modules_.find(image_name);
+            if (module == modules_.end()) {
+                failed_ = true;
+                break;
+            }
+
+            for (uint32_t local_type = 0; local_type < image.type_count && !failed_; ++local_type) {
+                const uint32_t type_index = static_cast<uint32_t>(image.type_start) + local_type;
+                TypeDefinition definition{};
+                if (!read_type_definition(type_index, definition) || definition.byval_type_index < 0 ||
+                    static_cast<uint32_t>(definition.byval_type_index) >= type_count_) {
+                    failed_ = true;
+                    break;
+                }
+                const std::string owner = type_name(static_cast<uint32_t>(definition.byval_type_index));
+                const std::string_view raw_type_name = metadata_.string(definition.name_index);
+                const std::string owner_alias =
+                        aliases_by_runtime_type[static_cast<uint32_t>(definition.byval_type_index)]
+                                .empty()
+                        ? owner
+                        : aliases_by_runtime_type[
+                                static_cast<uint32_t>(definition.byval_type_index)];
+                if (is_obfuscated_name(raw_type_name)) {
+                    const std::string parent = definition.parent_index >= 0
+                                               ? type_name(static_cast<uint32_t>(definition.parent_index))
+                                               : std::string();
+                    const std::string details = "base=" + parent + ";namespace=" +
+                                                std::string(metadata_.string(definition.namespace_index));
+                    write_alias_row(output, "type", type_index, image_name, "", "",
+                                    definition.token, "-1", raw_type_name,
+                                    type_alias(definition, type_index), details);
+                    ++aliases;
+                }
+
+                std::vector<std::string_view> method_roles(definition.method_count);
+
+                for (uint32_t local = 0; local < definition.field_count; ++local) {
+                    const uint32_t field_index = static_cast<uint32_t>(definition.field_start) + local;
+                    FieldDefinition field{};
+                    if (!read_field(field_index, field) || field.type_index < 0 ||
+                        static_cast<uint32_t>(field.type_index) >= type_count_) {
+                        failed_ = true;
+                        break;
+                    }
+                    const std::string_view name = metadata_.string(field.name_index);
+                    if (!is_obfuscated_name(name)) {
+                        continue;
+                    }
+                    const RuntimeType runtime = runtime_type(static_cast<uint32_t>(field.type_index));
+                    const std::string field_type = type_name(static_cast<uint32_t>(field.type_index));
+                    const bool literal = (runtime.attrs & kFieldLiteral) != 0;
+                    const bool is_static = (runtime.attrs & kStatic) != 0;
+                    const int32_t offset = literal
+                                           ? -1
+                                           : field_offset(type_index, local,
+                                                          definition.is_value_type(), is_static);
+                    const std::string alias = "Field_" +
+                                              type_component(
+                                                      static_cast<uint32_t>(field.type_index),
+                                                      "Value") +
+                                              '_' + alias_index(field_index);
+                    const std::string details = "type=" + field_type + ";static=" +
+                                                (is_static ? "true" : "false") + ";offset=" +
+                                                (offset < 0 ? "-1" : hex_value(offset));
+                    write_alias_row(output, "field", field_index, image_name, owner, owner_alias,
+                                    field.token, "-1", name, alias, details);
+                    ++aliases;
+                }
+
+                for (uint32_t local = 0; local < definition.property_count && !failed_; ++local) {
+                    const uint32_t property_index =
+                            static_cast<uint32_t>(definition.property_start) + local;
+                    PropertyDefinition property{};
+                    if (!read_property(property_index, property)) {
+                        failed_ = true;
+                        break;
+                    }
+                    const std::string_view name = metadata_.string(property.name_index);
+                    if (property.get >= 0 &&
+                        static_cast<uint32_t>(property.get) < method_roles.size()) {
+                        method_roles[static_cast<uint32_t>(property.get)] = "Getter";
+                    }
+                    if (property.set >= 0 &&
+                        static_cast<uint32_t>(property.set) < method_roles.size()) {
+                        method_roles[static_cast<uint32_t>(property.set)] = "Setter";
+                    }
+                    if (!is_obfuscated_name(name)) {
+                        continue;
+                    }
+                    MethodDefinition accessor{};
+                    int32_t property_type = -1;
+                    if (property.get >= 0) {
+                        if (!read_method(static_cast<int64_t>(definition.method_start) + property.get,
+                                         accessor)) {
+                            failed_ = true;
+                            break;
+                        }
+                        property_type = accessor.return_type;
+                    } else if (property.set >= 0) {
+                        if (!read_method(static_cast<int64_t>(definition.method_start) + property.set,
+                                         accessor)) {
+                            failed_ = true;
+                            break;
+                        }
+                        ParameterDefinition parameter{};
+                        if (!read_parameter(accessor.parameter_start, parameter)) {
+                            failed_ = true;
+                            break;
+                        }
+                        property_type = parameter.type_index;
+                    }
+                    if (property_type < 0 || static_cast<uint32_t>(property_type) >= type_count_) {
+                        failed_ = true;
+                        break;
+                    }
+                    const std::string value_type = type_name(static_cast<uint32_t>(property_type));
+                    const std::string alias = "Property_" +
+                                              type_component(
+                                                      static_cast<uint32_t>(property_type),
+                                                      "Value") +
+                                              '_' + alias_index(property_index);
+                    const std::string details = "type=" + value_type + ";get=" +
+                                                std::to_string(property.get) + ";set=" +
+                                                std::to_string(property.set);
+                    write_alias_row(output, "property", property_index, image_name, owner,
+                                    owner_alias, property.token, "-1", name, alias, details);
+                    ++aliases;
+                }
+
+                for (uint32_t local = 0; local < definition.event_count && !failed_; ++local) {
+                    const uint32_t event_index = static_cast<uint32_t>(definition.event_start) + local;
+                    EventDefinition event{};
+                    if (!read_event(event_index, event) || event.type_index < 0 ||
+                        static_cast<uint32_t>(event.type_index) >= type_count_) {
+                        failed_ = true;
+                        break;
+                    }
+                    const std::string_view name = metadata_.string(event.name_index);
+                    if (event.add >= 0 && static_cast<uint32_t>(event.add) < method_roles.size()) {
+                        method_roles[static_cast<uint32_t>(event.add)] = "EventAdd";
+                    }
+                    if (event.remove >= 0 &&
+                        static_cast<uint32_t>(event.remove) < method_roles.size()) {
+                        method_roles[static_cast<uint32_t>(event.remove)] = "EventRemove";
+                    }
+                    if (event.raise >= 0 &&
+                        static_cast<uint32_t>(event.raise) < method_roles.size()) {
+                        method_roles[static_cast<uint32_t>(event.raise)] = "EventRaise";
+                    }
+                    if (!is_obfuscated_name(name)) {
+                        continue;
+                    }
+                    const std::string event_type = type_name(static_cast<uint32_t>(event.type_index));
+                    const std::string alias = "Event_" +
+                                              type_component(
+                                                      static_cast<uint32_t>(event.type_index),
+                                                      "Handler") +
+                                              '_' + alias_index(event_index);
+                    const std::string details = "type=" + event_type + ";add=" +
+                                                std::to_string(event.add) + ";remove=" +
+                                                std::to_string(event.remove);
+                    write_alias_row(output, "event", event_index, image_name, owner, owner_alias,
+                                    event.token, "-1", name, alias, details);
+                    ++aliases;
+                }
+
+                for (uint32_t local = 0; local < definition.method_count && !failed_; ++local) {
+                    const uint32_t method_index = static_cast<uint32_t>(definition.method_start) + local;
+                    MethodDefinition method{};
+                    if (!read_method(method_index, method) || method.return_type < 0 ||
+                        static_cast<uint32_t>(method.return_type) >= type_count_) {
+                        failed_ = true;
+                        break;
+                    }
+                    const std::string_view name = metadata_.string(method.name_index);
+                    std::string prefix;
+                    if (is_obfuscated_name(name)) {
+                        prefix = method_roles[local].empty()
+                                 ? "Method"
+                                 : std::string(method_roles[local]);
+                    } else {
+                        prefix = accessor_alias_prefix(name);
+                    }
+                    if (prefix.empty()) {
+                        continue;
+                    }
+                    const std::string return_type = type_name(static_cast<uint32_t>(method.return_type));
+                    std::string signature = return_type + " " + std::string(name) + '(';
+                    for (uint32_t parameter_index = 0;
+                         parameter_index < method.parameter_count;
+                         ++parameter_index) {
+                        ParameterDefinition parameter{};
+                        if (!read_parameter(static_cast<int64_t>(method.parameter_start) +
+                                            parameter_index, parameter) ||
+                            parameter.type_index < 0 ||
+                            static_cast<uint32_t>(parameter.type_index) >= type_count_) {
+                            failed_ = true;
+                            break;
+                        }
+                        if (parameter_index) {
+                            signature += ", ";
+                        }
+                        signature += type_name(static_cast<uint32_t>(parameter.type_index));
+                    }
+                    signature += ')';
+                    const uintptr_t pointer = method_pointer(module->second, method);
+                    const std::string rva = pointer ? hex_value(pointer - base_) : "-1";
+                    std::string alias = prefix;
+                    if (prefix == "Method" || prefix == "Getter") {
+                        alias += '_' + type_component(
+                                static_cast<uint32_t>(method.return_type), "Value");
+                    }
+                    alias += '_' + alias_index(method_index);
+                    const std::string details = "parameters=" +
+                                                std::to_string(method.parameter_count) +
+                                                ";signature=" + signature;
+                    write_alias_row(output, "method", method_index, image_name, owner, owner_alias,
+                                    method.token, rva, name, alias, details);
+                    ++aliases;
+                }
+            }
+        }
+
+        output.flush();
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (failed_ || !stream_ok || !closed || aliases == 0) {
+            LOGE("Failed generating structural alias map");
+            return false;
+        }
+        result.aliases = aliases;
+        result.aliases_size = size;
+        result.aliases_sha256 = std::move(digest);
+        LOGI("Generated deobfuscation map: %u structural aliases", aliases);
+        return true;
+    }
+
     static void write_member_access(std::ostream &output, uint16_t flags) {
         switch (flags & kMemberAccessMask) {
             case kPrivate: output << "private "; break;
@@ -1720,6 +2320,7 @@ private:
 
     uintptr_t base_;
     MetadataView metadata_;
+    ReadableMaps readable_maps_;
     bool quiet_;
     uint32_t type_count_ = 0;
     uintptr_t type_pointers_ = 0;
@@ -1759,14 +2360,16 @@ bool validate_dump_runtime(const void *libunity_base,
 bool generate_dump_cs(const void *libunity_base,
                       const std::vector<uint8_t> &metadata,
                       const char *game_data_dir,
-                      DumpStats &stats) {
+                      DumpResult &result) {
     if (!libunity_base || !game_data_dir) {
         return false;
     }
-    const std::string path = std::string(game_data_dir) + "/files/dump.cs";
+    const std::string files_dir = std::string(game_data_dir) + "/files/";
+    const std::string path = files_dir + "dump.cs";
+    const std::string aliases_path = files_dir + "deobfuscation-map.csv";
     LOGI("Generating dump.cs without exported IL2CPP APIs");
     DumpGenerator generator(libunity_base, metadata, false);
-    return generator.generate(path, stats);
+    return generator.generate(path, aliases_path, result);
 }
 
 } // namespace standoff2

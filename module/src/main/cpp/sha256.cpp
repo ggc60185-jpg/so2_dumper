@@ -30,110 +30,6 @@ uint32_t rotate_right(uint32_t value, uint32_t count) {
     return (value >> count) | (value << (32U - count));
 }
 
-class Sha256 {
-public:
-    void update(const uint8_t *data, size_t size) {
-        for (size_t index = 0; index < size; ++index) {
-            block_[block_size_++] = data[index];
-            if (block_size_ == block_.size()) {
-                transform();
-                bit_count_ += 512;
-                block_size_ = 0;
-            }
-        }
-    }
-
-    std::array<uint8_t, 32> finish() {
-        bit_count_ += static_cast<uint64_t>(block_size_) * 8U;
-        block_[block_size_++] = 0x80;
-
-        if (block_size_ > 56) {
-            while (block_size_ < block_.size()) {
-                block_[block_size_++] = 0;
-            }
-            transform();
-            block_size_ = 0;
-        }
-        while (block_size_ < 56) {
-            block_[block_size_++] = 0;
-        }
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            block_[block_size_++] = static_cast<uint8_t>(bit_count_ >> shift);
-        }
-        transform();
-
-        std::array<uint8_t, 32> result{};
-        for (size_t index = 0; index < state_.size(); ++index) {
-            result[index * 4] = static_cast<uint8_t>(state_[index] >> 24U);
-            result[index * 4 + 1] = static_cast<uint8_t>(state_[index] >> 16U);
-            result[index * 4 + 2] = static_cast<uint8_t>(state_[index] >> 8U);
-            result[index * 4 + 3] = static_cast<uint8_t>(state_[index]);
-        }
-        return result;
-    }
-
-private:
-    void transform() {
-        std::array<uint32_t, 64> words{};
-        for (size_t index = 0; index < 16; ++index) {
-            words[index] = (static_cast<uint32_t>(block_[index * 4]) << 24U) |
-                           (static_cast<uint32_t>(block_[index * 4 + 1]) << 16U) |
-                           (static_cast<uint32_t>(block_[index * 4 + 2]) << 8U) |
-                           static_cast<uint32_t>(block_[index * 4 + 3]);
-        }
-        for (size_t index = 16; index < words.size(); ++index) {
-            const uint32_t s0 = rotate_right(words[index - 15], 7) ^
-                                rotate_right(words[index - 15], 18) ^
-                                (words[index - 15] >> 3U);
-            const uint32_t s1 = rotate_right(words[index - 2], 17) ^
-                                rotate_right(words[index - 2], 19) ^
-                                (words[index - 2] >> 10U);
-            words[index] = words[index - 16] + s0 + words[index - 7] + s1;
-        }
-
-        uint32_t a = state_[0];
-        uint32_t b = state_[1];
-        uint32_t c = state_[2];
-        uint32_t d = state_[3];
-        uint32_t e = state_[4];
-        uint32_t f = state_[5];
-        uint32_t g = state_[6];
-        uint32_t h = state_[7];
-        for (size_t index = 0; index < words.size(); ++index) {
-            const uint32_t sum1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
-            const uint32_t choice = (e & f) ^ (~e & g);
-            const uint32_t temporary1 = h + sum1 + choice + kRoundConstants[index] + words[index];
-            const uint32_t sum0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
-            const uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t temporary2 = sum0 + majority;
-            h = g;
-            g = f;
-            f = e;
-            e = d + temporary1;
-            d = c;
-            c = b;
-            b = a;
-            a = temporary1 + temporary2;
-        }
-        state_[0] += a;
-        state_[1] += b;
-        state_[2] += c;
-        state_[3] += d;
-        state_[4] += e;
-        state_[5] += f;
-        state_[6] += g;
-        state_[7] += h;
-    }
-
-    std::array<uint8_t, 64> block_{};
-    size_t block_size_ = 0;
-    uint64_t bit_count_ = 0;
-    std::array<uint32_t, 8> state_ = {
-            0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-            0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-    };
-};
-
 std::string to_hex(const std::array<uint8_t, 32> &bytes) {
     std::ostringstream output;
     output << std::hex << std::setfill('0');
@@ -145,10 +41,102 @@ std::string to_hex(const std::array<uint8_t, 32> &bytes) {
 
 } // namespace
 
+void Sha256Hasher::update(const uint8_t *data, size_t size) {
+    for (size_t index = 0; index < size; ++index) {
+        block_[block_size_++] = data[index];
+        if (block_size_ == block_.size()) {
+            transform();
+            bit_count_ += 512;
+            block_size_ = 0;
+        }
+    }
+}
+
+std::string Sha256Hasher::finish() {
+    bit_count_ += static_cast<uint64_t>(block_size_) * 8U;
+    block_[block_size_++] = 0x80;
+
+    if (block_size_ > 56) {
+        while (block_size_ < block_.size()) {
+            block_[block_size_++] = 0;
+        }
+        transform();
+        block_size_ = 0;
+    }
+    while (block_size_ < 56) {
+        block_[block_size_++] = 0;
+    }
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        block_[block_size_++] = static_cast<uint8_t>(bit_count_ >> shift);
+    }
+    transform();
+
+    std::array<uint8_t, 32> result{};
+    for (size_t index = 0; index < state_.size(); ++index) {
+        result[index * 4] = static_cast<uint8_t>(state_[index] >> 24U);
+        result[index * 4 + 1] = static_cast<uint8_t>(state_[index] >> 16U);
+        result[index * 4 + 2] = static_cast<uint8_t>(state_[index] >> 8U);
+        result[index * 4 + 3] = static_cast<uint8_t>(state_[index]);
+    }
+    return to_hex(result);
+}
+
+void Sha256Hasher::transform() {
+    std::array<uint32_t, 64> words{};
+    for (size_t index = 0; index < 16; ++index) {
+        words[index] = (static_cast<uint32_t>(block_[index * 4]) << 24U) |
+                       (static_cast<uint32_t>(block_[index * 4 + 1]) << 16U) |
+                       (static_cast<uint32_t>(block_[index * 4 + 2]) << 8U) |
+                       static_cast<uint32_t>(block_[index * 4 + 3]);
+    }
+    for (size_t index = 16; index < words.size(); ++index) {
+        const uint32_t s0 = rotate_right(words[index - 15], 7) ^
+                            rotate_right(words[index - 15], 18) ^
+                            (words[index - 15] >> 3U);
+        const uint32_t s1 = rotate_right(words[index - 2], 17) ^
+                            rotate_right(words[index - 2], 19) ^
+                            (words[index - 2] >> 10U);
+        words[index] = words[index - 16] + s0 + words[index - 7] + s1;
+    }
+
+    uint32_t a = state_[0];
+    uint32_t b = state_[1];
+    uint32_t c = state_[2];
+    uint32_t d = state_[3];
+    uint32_t e = state_[4];
+    uint32_t f = state_[5];
+    uint32_t g = state_[6];
+    uint32_t h = state_[7];
+    for (size_t index = 0; index < words.size(); ++index) {
+        const uint32_t sum1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
+        const uint32_t choice = (e & f) ^ (~e & g);
+        const uint32_t temporary1 = h + sum1 + choice + kRoundConstants[index] + words[index];
+        const uint32_t sum0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
+        const uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t temporary2 = sum0 + majority;
+        h = g;
+        g = f;
+        f = e;
+        e = d + temporary1;
+        d = c;
+        c = b;
+        b = a;
+        a = temporary1 + temporary2;
+    }
+    state_[0] += a;
+    state_[1] += b;
+    state_[2] += c;
+    state_[3] += d;
+    state_[4] += e;
+    state_[5] += f;
+    state_[6] += g;
+    state_[7] += h;
+}
+
 std::string sha256(const uint8_t *data, size_t size) {
-    Sha256 hash;
+    Sha256Hasher hash;
     hash.update(data, size);
-    return to_hex(hash.finish());
+    return hash.finish();
 }
 
 bool sha256_file(const std::string &path, std::string &digest, uint64_t &size) {
@@ -156,7 +144,7 @@ bool sha256_file(const std::string &path, std::string &digest, uint64_t &size) {
     if (!input) {
         return false;
     }
-    Sha256 hash;
+    Sha256Hasher hash;
     std::vector<uint8_t> buffer(1024 * 1024);
     size = 0;
     while (input) {
@@ -171,7 +159,7 @@ bool sha256_file(const std::string &path, std::string &digest, uint64_t &size) {
     if (!input.eof()) {
         return false;
     }
-    digest = to_hex(hash.finish());
+    digest = hash.finish();
     return true;
 }
 
