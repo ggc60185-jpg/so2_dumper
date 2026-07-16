@@ -24,6 +24,8 @@ struct DumpResult {
     DumpStats stats{};
     uint64_t dump_size = 0;
     std::string dump_sha256;
+    uint64_t readable_dump_size = 0;
+    std::string readable_dump_sha256;
     uint32_t aliases = 0;
     uint64_t aliases_size = 0;
     std::string aliases_sha256;

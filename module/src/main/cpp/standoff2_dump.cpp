@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -43,13 +44,16 @@ constexpr uint32_t kExpectedParameterDefaultCount = 4510;
 constexpr uint32_t kExpectedGenericConstraintCount = 2447;
 constexpr uint32_t kExpectedFieldOffsetCount = 32644;
 constexpr uint32_t kExpectedCodeGenModuleCount = 338;
-constexpr uint64_t kExpectedDumpSize = 41732992;
-constexpr char kExpectedDumpSha256[] =
-        "81dae03d426bee818b995facf6524bf5ef510c7e73a0330f9c2feea6426a6ca4";
-constexpr uint32_t kExpectedStructuralAliasCount = 95592;
-constexpr uint64_t kExpectedAliasMapSize = 18678516;
-constexpr char kExpectedAliasMapSha256[] =
-        "0d2fb9a046fe6b0cc277046b384fb7ae13e09be5493fd92affbcabf21baac924";
+[[maybe_unused]] constexpr uint64_t kExpectedDumpSize = 41732992;
+[[maybe_unused]] constexpr char kExpectedDumpSha256[] =
+        "bd9d6cacf5b92c62ed6e0845463239195eb95f8cfd307933cb50008384776d7c";
+[[maybe_unused]] constexpr uint64_t kExpectedReadableDumpSize = 42209966;
+[[maybe_unused]] constexpr char kExpectedReadableDumpSha256[] =
+        "431f10434621cabc54d0d830b5b9889c9ecdf6be6bc353116302483ea0ea49b7";
+[[maybe_unused]] constexpr uint32_t kExpectedStructuralAliasCount = 107506;
+[[maybe_unused]] constexpr uint64_t kExpectedAliasMapSize = 27173921;
+[[maybe_unused]] constexpr char kExpectedAliasMapSha256[] =
+        "6770faaae2e26b9f4571237c3bfc4f6e2fdc92164c9d060a70ef386625823a30";
 
 constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
 constexpr uint32_t kMetadataVersion = 39;
@@ -284,6 +288,37 @@ struct RuntimeType {
 struct ModuleInfo {
     uint64_t method_count;
     uintptr_t method_pointers;
+};
+
+enum class OutputMode : uint8_t {
+    Canonical,
+    Readable,
+};
+
+enum class MethodRole : uint8_t {
+    None,
+    Getter,
+    Setter,
+    EventAdd,
+    EventRemove,
+    EventRaise,
+};
+
+enum class AliasConfidence : uint8_t {
+    None,
+    Exact,
+    Inherited,
+    Structural,
+    Guess,
+};
+
+enum class AliasSource : uint8_t {
+    None,
+    MetadataIndex,
+    ParameterPosition,
+    GenericPosition,
+    MetadataAccessor,
+    InterfaceVtable,
 };
 
 class ReadableMaps {
@@ -556,7 +591,8 @@ public:
         return true;
     }
 
-    bool generate(const std::string &path, const std::string &aliases_path, DumpResult &result) {
+    bool generate(const std::string &path, const std::string &readable_path,
+                  const std::string &aliases_path, DumpResult &result) {
         if (!initialize()) {
             return false;
         }
@@ -570,7 +606,8 @@ public:
         }
         std::ostream output(&buffer);
 
-        const bool generated = write_contents(output);
+        reset_write_counters();
+        const bool generated = write_contents(output, OutputMode::Canonical);
         output.flush();
         const bool stream_ok = output.good();
         std::string digest;
@@ -592,20 +629,60 @@ public:
             std::remove(temporary_aliases_path.c_str());
             return false;
         }
+
+        const std::string temporary_readable_path = readable_path + ".tmp";
+        std::remove(temporary_readable_path.c_str());
+        HashingFileBuffer readable_buffer;
+        if (!readable_buffer.open(temporary_readable_path)) {
+            std::remove(temporary_path.c_str());
+            std::remove(temporary_aliases_path.c_str());
+            LOGE("Cannot open %s", temporary_readable_path.c_str());
+            return false;
+        }
+        std::ostream readable_output(&readable_buffer);
+        reset_write_counters();
+        const bool readable_generated = write_contents(readable_output, OutputMode::Readable);
+        readable_output.flush();
+        const bool readable_stream_ok = readable_output.good();
+        std::string readable_digest;
+        uint64_t readable_size = 0;
+        const bool readable_closed = readable_buffer.close(readable_digest, readable_size);
+        if (!readable_generated || !readable_stream_ok || !readable_closed || !counts_valid()) {
+            std::remove(temporary_path.c_str());
+            std::remove(temporary_aliases_path.c_str());
+            std::remove(temporary_readable_path.c_str());
+            LOGE("Failed while generating %s after %u types and %u methods",
+                 readable_path.c_str(), written_types_, written_methods_);
+            return false;
+        }
+        result.readable_dump_size = readable_size;
+        result.readable_dump_sha256 = std::move(readable_digest);
+#if !defined(SO2_DUMPER_CAPTURE_OUTPUTS)
         if (result.dump_size != kExpectedDumpSize ||
             result.dump_sha256 != kExpectedDumpSha256 ||
+            result.readable_dump_size != kExpectedReadableDumpSize ||
+            result.readable_dump_sha256 != kExpectedReadableDumpSha256 ||
             result.aliases != kExpectedStructuralAliasCount ||
             result.aliases_size != kExpectedAliasMapSize ||
             result.aliases_sha256 != kExpectedAliasMapSha256) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
+            std::remove(temporary_readable_path.c_str());
             LOGE("Generated output fingerprints do not match the supported build");
             return false;
         }
+#endif
         if (std::rename(temporary_aliases_path.c_str(), aliases_path.c_str()) != 0) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
+            std::remove(temporary_readable_path.c_str());
             LOGE("Cannot move generated alias map to %s", aliases_path.c_str());
+            return false;
+        }
+        if (std::rename(temporary_readable_path.c_str(), readable_path.c_str()) != 0) {
+            std::remove(temporary_path.c_str());
+            std::remove(temporary_readable_path.c_str());
+            LOGE("Cannot move generated readable dump to %s", readable_path.c_str());
             return false;
         }
         if (std::rename(temporary_path.c_str(), path.c_str()) != 0) {
@@ -617,6 +694,8 @@ public:
         LOGI("Generated dump.cs: %u types, %u methods, %u fields, %u properties, %u events",
              result.stats.types, result.stats.methods, result.stats.fields,
              result.stats.properties, result.stats.events);
+        LOGI("Generated dump-readable.cs: %llu bytes",
+             static_cast<unsigned long long>(result.readable_dump_size));
         return true;
     }
 
@@ -657,9 +736,13 @@ private:
     static constexpr uint16_t kGenericValueType = 0x0008;
     static constexpr uint16_t kGenericDefaultConstructor = 0x0010;
 
-    bool write_contents(std::ostream &output) {
-        output << "// so2_dumper v1.3.0\n"
-               << "// Address mode: ELF-relative (ASLR-independent)\n\n";
+    bool write_contents(std::ostream &output, OutputMode mode) {
+        output << "// so2_dumper v1.4.0\n"
+               << "// Address mode: ELF-relative (ASLR-independent)\n";
+        if (mode == OutputMode::Readable) {
+            output << "// Readable aliases are inferred; original names remain in dump.cs\n";
+        }
+        output << '\n';
 
         for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
             ImageDefinition image{};
@@ -691,7 +774,7 @@ private:
 
             for (uint32_t local_type = 0; local_type < image.type_count; ++local_type) {
                 const int64_t type_index = static_cast<int64_t>(image.type_start) + local_type;
-                if (!write_type(output, image_name, type_index, module->second)) {
+                if (!write_type(output, image_name, type_index, module->second, mode)) {
                     if (!quiet_) {
                         TypeDefinition definition{};
                         const std::string_view name = read_type_definition(type_index, definition)
@@ -715,6 +798,18 @@ private:
                 written_generic_constraints_,
         };
         return !failed_ && output.good();
+    }
+
+    void reset_write_counters() {
+        stats_ = {};
+        written_types_ = 0;
+        written_methods_ = 0;
+        written_fields_ = 0;
+        written_properties_ = 0;
+        written_events_ = 0;
+        written_field_defaults_ = 0;
+        written_parameter_defaults_ = 0;
+        written_generic_constraints_ = 0;
     }
 
     bool counts_valid() const {
@@ -785,8 +880,12 @@ private:
 
         type_names_.resize(type_count_);
         nested_type_names_.resize(type_count_);
+        readable_type_names_.resize(type_count_);
+        readable_nested_type_names_.resize(type_count_);
         type_name_states_.assign(type_count_, 0);
         nested_type_name_states_.assign(type_count_, 0);
+        readable_type_name_states_.assign(type_count_, 0);
+        readable_nested_type_name_states_.assign(type_count_, 0);
         type_index_by_pointer_.reserve(type_count_ * 2);
         for (uint32_t index = 0; index < type_count_; ++index) {
             const uintptr_t pointer = read_value<uint64_t>(
@@ -1045,7 +1144,17 @@ private:
         };
     }
 
-    std::string generic_parameters(int16_t container_index) {
+    std::string generic_parameter_display_name(const GenericParameterDefinition &parameter,
+                                               OutputMode mode) {
+        const std::string_view original = metadata_.string(parameter.name_index);
+        if (mode == OutputMode::Readable && is_obfuscated_name(original)) {
+            return "T" + std::to_string(parameter.index_in_owner);
+        }
+        return std::string(original);
+    }
+
+    std::string generic_parameters(int16_t container_index,
+                                   OutputMode mode = OutputMode::Canonical) {
         const uint8_t *container = metadata_.record(kGenericContainers, container_index, 16);
         if (!container) {
             failed_ = true;
@@ -1067,14 +1176,14 @@ private:
             if (index) {
                 result += ", ";
             }
-            result += metadata_.string(parameter.name_index);
+            result += generic_parameter_display_name(parameter, mode);
         }
         result += ">";
         return result;
     }
 
     bool write_generic_constraints(std::ostream &output, int16_t container_index,
-                                   std::string_view prefix) {
+                                   std::string_view prefix, OutputMode mode) {
         if (container_index < 0) {
             return true;
         }
@@ -1112,7 +1221,8 @@ private:
                 if (runtime_index < 0 || static_cast<uint32_t>(runtime_index) >= type_count_) {
                     return false;
                 }
-                constraints.push_back(type_name(static_cast<uint32_t>(runtime_index)));
+                constraints.push_back(type_name(static_cast<uint32_t>(runtime_index), false, 0,
+                                                mode));
             }
             if (!value_type && (parameter.flags & kGenericDefaultConstructor) != 0) {
                 constraints.emplace_back("new()");
@@ -1121,7 +1231,7 @@ private:
                 continue;
             }
 
-            output << prefix << "where " << metadata_.string(parameter.name_index) << " : "
+            output << prefix << "where " << generic_parameter_display_name(parameter, mode) << " : "
                    << constraints.front();
             for (size_t index = 1; index < constraints.size(); ++index) {
                 output << ", " << constraints[index];
@@ -1131,13 +1241,20 @@ private:
         return !failed_;
     }
 
-    std::string type_name(uint32_t index, bool nested = false, uint32_t depth = 0) {
+    std::string type_name(uint32_t index, bool nested = false, uint32_t depth = 0,
+                          OutputMode mode = OutputMode::Canonical) {
         if (index >= type_count_ || depth > 32) {
             failed_ = true;
             return "InvalidType";
         }
-        std::vector<std::string> &cache = nested ? nested_type_names_ : type_names_;
-        std::vector<uint8_t> &states = nested ? nested_type_name_states_ : type_name_states_;
+        std::vector<std::string> &cache = mode == OutputMode::Readable
+                                          ? (nested ? readable_nested_type_names_
+                                                    : readable_type_names_)
+                                          : (nested ? nested_type_names_ : type_names_);
+        std::vector<uint8_t> &states = mode == OutputMode::Readable
+                                       ? (nested ? readable_nested_type_name_states_
+                                                 : readable_type_name_states_)
+                                       : (nested ? nested_type_name_states_ : type_name_states_);
         if (states[index] == 2) {
             return cache[index];
         }
@@ -1147,20 +1264,20 @@ private:
         states[index] = 1;
         const uintptr_t pointer = read_value<uint64_t>(
                 reinterpret_cast<const void *>(type_pointers_ + index * sizeof(uint64_t)));
-        cache[index] = format_type(pointer, nested, depth + 1);
+        cache[index] = format_type(pointer, nested, depth + 1, mode);
         states[index] = 2;
         return cache[index];
     }
 
-    std::string type_name_at(uintptr_t pointer, bool nested, uint32_t depth) {
+    std::string type_name_at(uintptr_t pointer, bool nested, uint32_t depth, OutputMode mode) {
         const auto found = type_index_by_pointer_.find(pointer);
         if (found != type_index_by_pointer_.end()) {
-            return type_name(found->second, nested, depth + 1);
+            return type_name(found->second, nested, depth + 1, mode);
         }
-        return format_type(pointer, nested, depth + 1);
+        return format_type(pointer, nested, depth + 1, mode);
     }
 
-    std::string format_type(uintptr_t pointer, bool nested, uint32_t depth) {
+    std::string format_type(uintptr_t pointer, bool nested, uint32_t depth, OutputMode mode) {
         if (depth > 32) {
             return "RecursiveType";
         }
@@ -1186,20 +1303,20 @@ private:
             case 0x1C: return "object";
             case 0x11:
             case 0x12:
-                return type_definition_name(type.data, nested, depth + 1);
+                return type_definition_name(type.data, nested, depth + 1, mode);
             case 0x13:
             case 0x1E:
-                return generic_parameter_name(type.data);
+                return generic_parameter_name(type.data, mode);
             case 0x0F:
-                return type_name_at(type.data, false, depth + 1) + "*";
+                return type_name_at(type.data, false, depth + 1, mode) + "*";
             case 0x10:
-                return type_name_at(type.data, false, depth + 1) + "&";
+                return type_name_at(type.data, false, depth + 1, mode) + "&";
             case 0x1D:
-                return type_name_at(type.data, false, depth + 1) + "[]";
+                return type_name_at(type.data, false, depth + 1, mode) + "[]";
             case 0x14:
-                return array_type_name(type.data, depth + 1);
+                return array_type_name(type.data, depth + 1, mode);
             case 0x15:
-                return generic_instance_name(type.data, depth + 1);
+                return generic_instance_name(type.data, depth + 1, mode);
             default: {
                 char buffer[24];
                 std::snprintf(buffer, sizeof(buffer), "Type_0x%02X", type.kind);
@@ -1208,7 +1325,8 @@ private:
         }
     }
 
-    std::string type_definition_name(uintptr_t handle, bool nested, uint32_t depth) {
+    std::string type_definition_name(uintptr_t handle, bool nested, uint32_t depth,
+                                     OutputMode mode) {
         const uintptr_t start = base_ + kProtectedMetadataOffset + kProtectedTypeDefinitionsOffset;
         if (handle < start || (handle - start) % 82 != 0) {
             failed_ = true;
@@ -1223,39 +1341,43 @@ private:
 
         std::string result;
         if (definition.declaring_type_index >= 0) {
-            result = type_name(static_cast<uint32_t>(definition.declaring_type_index), true, depth + 1);
+            result = type_name(static_cast<uint32_t>(definition.declaring_type_index), true,
+                               depth + 1, mode);
             result += '.';
         }
-        std::string name(metadata_.string(definition.name_index));
+        std::string name = mode == OutputMode::Readable &&
+                           index < type_aliases_.size() && !type_aliases_[index].empty()
+                           ? type_aliases_[index]
+                           : std::string(metadata_.string(definition.name_index));
         if (definition.generic_container_index >= 0) {
             const size_t marker = name.find('`');
             if (marker != std::string::npos) {
                 name.resize(marker);
             }
             if (!nested) {
-                name += generic_parameters(definition.generic_container_index);
+                name += generic_parameters(definition.generic_container_index, mode);
             }
         }
         result += name;
         return result;
     }
 
-    std::string generic_parameter_name(uintptr_t handle) {
+    std::string generic_parameter_name(uintptr_t handle, OutputMode mode) {
         const uintptr_t start = base_ + kProtectedMetadataOffset + kProtectedGenericParametersOffset;
         if (handle < start || (handle - start) % 14 != 0) {
             failed_ = true;
             return "InvalidGenericParameter";
         }
         const uint64_t index = (handle - start) / 14;
-        const uint8_t *parameter = metadata_.record(kGenericParameters, index, 14);
-        if (!parameter) {
+        GenericParameterDefinition parameter{};
+        if (!read_generic_parameter(static_cast<int64_t>(index), parameter)) {
             failed_ = true;
             return "InvalidGenericParameter";
         }
-        return std::string(metadata_.string(read_value<uint32_t>(parameter + 2)));
+        return generic_parameter_display_name(parameter, mode);
     }
 
-    std::string array_type_name(uintptr_t pointer, uint32_t depth) {
+    std::string array_type_name(uintptr_t pointer, uint32_t depth, OutputMode mode) {
         if (!address_valid(pointer, 40)) {
             failed_ = true;
             return "InvalidArray";
@@ -1263,7 +1385,7 @@ private:
         const uintptr_t element = read_value<uint64_t>(reinterpret_cast<const void *>(pointer + 16));
         const uint8_t rank = static_cast<uint8_t>(
                 read_value<uint64_t>(reinterpret_cast<const void *>(pointer + 32)) & 0xFF);
-        std::string result = type_name_at(element, false, depth + 1);
+        std::string result = type_name_at(element, false, depth + 1, mode);
         result += '[';
         if (rank > 1) {
             result.append(rank - 1, ',');
@@ -1272,7 +1394,7 @@ private:
         return result;
     }
 
-    std::string generic_instance_name(uintptr_t pointer, uint32_t depth) {
+    std::string generic_instance_name(uintptr_t pointer, uint32_t depth, OutputMode mode) {
         if (!address_valid(pointer, 32)) {
             failed_ = true;
             return "InvalidGenericInstance";
@@ -1281,7 +1403,7 @@ private:
                 reinterpret_cast<const void *>(pointer + 8));
         const uintptr_t type_pointer = read_value<uint64_t>(
                 reinterpret_cast<const void *>(pointer + 16));
-        std::string result = type_name_at(type_pointer, true, depth + 1);
+        std::string result = type_name_at(type_pointer, true, depth + 1, mode);
         const size_t marker = result.find('`');
         if (marker != std::string::npos) {
             result.resize(marker);
@@ -1307,7 +1429,7 @@ private:
             }
             const uintptr_t argument = read_value<uint64_t>(
                     reinterpret_cast<const void *>(arguments + index * sizeof(uint64_t)));
-            result += type_name_at(argument, false, depth + 1);
+            result += type_name_at(argument, false, depth + 1, mode);
         }
         result += '>';
         return result;
@@ -1528,11 +1650,27 @@ private:
     }
 
     static bool is_obfuscated_name(std::string_view name) {
-        if (name.size() != 15) {
+        if (name.size() < 15 ||
+            !std::all_of(name.begin(), name.begin() + 15,
+                         [](char value) { return value >= 'A' && value <= 'H'; })) {
             return false;
         }
-        return std::all_of(name.begin(), name.end(),
-                           [](char value) { return value >= 'A' && value <= 'H'; });
+        if (name.size() == 15) {
+            return true;
+        }
+        return name[15] == '`' && name.size() > 16 &&
+               std::all_of(name.begin() + 16, name.end(),
+                           [](char value) { return value >= '0' && value <= '9'; });
+    }
+
+    static bool obfuscated_backing_field(std::string_view name, std::string_view &subject) {
+        constexpr std::string_view kSuffix = ">k__BackingField";
+        if (name.size() != 1 + 15 + kSuffix.size() || name.front() != '<' ||
+            name.substr(16) != kSuffix) {
+            return false;
+        }
+        subject = name.substr(1, 15);
+        return is_obfuscated_name(subject);
     }
 
     static std::string accessor_alias_prefix(std::string_view name) {
@@ -1627,16 +1765,120 @@ private:
         return output.str();
     }
 
+    static const char *confidence_name(AliasConfidence confidence) {
+        switch (confidence) {
+            case AliasConfidence::Exact: return "exact";
+            case AliasConfidence::Inherited: return "inherited";
+            case AliasConfidence::Structural: return "structural";
+            case AliasConfidence::Guess: return "guess";
+            default: return "none";
+        }
+    }
+
+    static const char *source_name(AliasSource source) {
+        switch (source) {
+            case AliasSource::MetadataIndex: return "metadata_index";
+            case AliasSource::ParameterPosition: return "parameter_position";
+            case AliasSource::GenericPosition: return "generic_position";
+            case AliasSource::MetadataAccessor: return "metadata_accessor";
+            case AliasSource::InterfaceVtable: return "interface_vtable";
+            default: return "none";
+        }
+    }
+
+    static std::string structural_fingerprint(std::string_view descriptor) {
+        const std::string digest = sha256(
+                reinterpret_cast<const uint8_t *>(descriptor.data()), descriptor.size());
+        return "so2:" + digest.substr(0, 24);
+    }
+
+    static bool identifier_character(char value) {
+        return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+               (value >= '0' && value <= '9') || value == '_';
+    }
+
+    static std::string normalized_structure_name(std::string_view value) {
+        std::string result;
+        for (size_t index = 0; index < value.size();) {
+            const bool boundary_before = index == 0 || !identifier_character(value[index - 1]);
+            if (boundary_before && index + 15 <= value.size() &&
+                std::all_of(value.begin() + static_cast<std::ptrdiff_t>(index),
+                            value.begin() + static_cast<std::ptrdiff_t>(index + 15),
+                            [](char character) { return character >= 'A' && character <= 'H'; }) &&
+                (index + 15 == value.size() || !identifier_character(value[index + 15]))) {
+                result += "ObfuscatedIdentifier";
+                index += 15;
+                if (index < value.size() && value[index] == '`') {
+                    result += "`N";
+                    ++index;
+                    while (index < value.size() && value[index] >= '0' && value[index] <= '9') {
+                        ++index;
+                    }
+                }
+                continue;
+            }
+            result += value[index++];
+        }
+        return result;
+    }
+
+    static std::string sanitize_identifier(std::string_view value, std::string_view fallback) {
+        std::string result;
+        for (const char character : value) {
+            if (identifier_character(character)) {
+                result += character;
+            } else if (!result.empty() && result.back() != '_') {
+                result += '_';
+            }
+        }
+        while (!result.empty() && result.back() == '_') {
+            result.pop_back();
+        }
+        if (result.empty()) {
+            result = fallback;
+        }
+        if (result[0] >= '0' && result[0] <= '9') {
+            result.insert(result.begin(), '_');
+        }
+        return result;
+    }
+
+    static std::string inherited_member_alias(std::string_view inherited_name, uint32_t index) {
+        return sanitize_identifier(inherited_name, "InheritedMember") + "__" + alias_index(index);
+    }
+
+    static std::string accessor_subject(std::string_view inherited_name) {
+        for (const std::string_view prefix : {"get_", "set_", "add_", "remove_", "raise_"}) {
+            if (inherited_name.size() > prefix.size() &&
+                inherited_name.substr(0, prefix.size()) == prefix) {
+                return sanitize_identifier(inherited_name.substr(prefix.size()), "Member");
+            }
+        }
+        return {};
+    }
+
     static void write_alias_row(std::ostream &output, std::string_view kind, uint32_t index,
                                 std::string_view image, std::string_view owner,
                                 std::string_view owner_alias, uint32_t token,
                                 std::string_view rva, std::string_view original,
-                                std::string_view alias, std::string_view details) {
+                                std::string_view alias, std::string_view details,
+                                AliasConfidence confidence = AliasConfidence::Structural,
+                                AliasSource source = AliasSource::MetadataIndex,
+                                std::string_view descriptor = {}) {
+        std::string default_descriptor;
+        if (descriptor.empty()) {
+            default_descriptor = std::string(kind) + '|' + std::string(image) + '|' +
+                                 std::string(owner) + '|' + std::to_string(index);
+            descriptor = default_descriptor;
+        }
         output << csv_escape(kind) << ',' << index << ',' << csv_escape(image) << ','
                << csv_escape(owner) << ',' << csv_escape(owner_alias) << ','
                << csv_escape(hex_value(token)) << ',' << csv_escape(rva) << ','
                << csv_escape(original) << ',' << csv_escape(alias) << ','
-               << csv_escape("structural") << ',' << csv_escape(details) << '\n';
+               << csv_escape(confidence_name(confidence)) << ','
+               << csv_escape(source_name(source)) << ','
+               << csv_escape(structural_fingerprint(descriptor)) << ','
+               << csv_escape(details) << '\n';
     }
 
     std::string type_alias(const TypeDefinition &definition, uint32_t type_index) {
@@ -1657,47 +1899,187 @@ private:
         return category + '_' + alias_index(type_index);
     }
 
+    bool prepare_alias_catalog() {
+        type_aliases_.assign(kExpectedTypeDefinitionCount, {});
+        field_aliases_.assign(kExpectedFieldCount, {});
+        method_aliases_.assign(kExpectedMethodCount, {});
+        property_aliases_.assign(kExpectedPropertyCount, {});
+        event_aliases_.assign(kExpectedEventCount, {});
+        inherited_method_names_.assign(kExpectedMethodCount, {});
+        method_roles_.assign(kExpectedMethodCount, MethodRole::None);
+        method_confidences_.assign(kExpectedMethodCount, AliasConfidence::None);
+        method_sources_.assign(kExpectedMethodCount, AliasSource::None);
+        property_confidences_.assign(kExpectedPropertyCount, AliasConfidence::None);
+        property_sources_.assign(kExpectedPropertyCount, AliasSource::None);
+        event_confidences_.assign(kExpectedEventCount, AliasConfidence::None);
+        event_sources_.assign(kExpectedEventCount, AliasSource::None);
+        type_fingerprints_.assign(kExpectedTypeDefinitionCount, {});
+
+        std::vector<int32_t> definition_by_runtime_type(type_count_, -1);
+        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+            TypeDefinition definition{};
+            if (!read_type_definition(type_index, definition) ||
+                definition.byval_type_index < 0 ||
+                static_cast<uint32_t>(definition.byval_type_index) >= type_count_) {
+                return false;
+            }
+            definition_by_runtime_type[static_cast<uint32_t>(definition.byval_type_index)] =
+                    static_cast<int32_t>(type_index);
+            if (is_obfuscated_name(metadata_.string(definition.name_index))) {
+                type_aliases_[type_index] = type_alias(definition, type_index);
+            }
+
+            for (uint32_t local = 0; local < definition.property_count; ++local) {
+                PropertyDefinition property{};
+                if (!read_property(static_cast<int64_t>(definition.property_start) + local,
+                                   property)) {
+                    return false;
+                }
+                if (property.get >= 0 &&
+                    static_cast<uint32_t>(property.get) < definition.method_count) {
+                    method_roles_[static_cast<uint32_t>(definition.method_start + property.get)] =
+                            MethodRole::Getter;
+                }
+                if (property.set >= 0 &&
+                    static_cast<uint32_t>(property.set) < definition.method_count) {
+                    method_roles_[static_cast<uint32_t>(definition.method_start + property.set)] =
+                            MethodRole::Setter;
+                }
+            }
+            for (uint32_t local = 0; local < definition.event_count; ++local) {
+                EventDefinition event{};
+                if (!read_event(static_cast<int64_t>(definition.event_start) + local, event)) {
+                    return false;
+                }
+                for (const auto &[relative, role] : {
+                        std::pair<int32_t, MethodRole>{event.add, MethodRole::EventAdd},
+                        {event.remove, MethodRole::EventRemove},
+                        {event.raise, MethodRole::EventRaise},
+                }) {
+                    if (relative >= 0 && static_cast<uint32_t>(relative) < definition.method_count) {
+                        method_roles_[static_cast<uint32_t>(definition.method_start + relative)] = role;
+                    }
+                }
+            }
+        }
+
+        std::vector<uint8_t> ambiguous(kExpectedMethodCount, 0);
+        constexpr uint32_t kMethodDefinitionUsage = 3;
+        constexpr uint32_t kEncodedIndexMask = 0x1FFFFFFF;
+        for (uint32_t type_index = 0; type_index < kExpectedTypeDefinitionCount; ++type_index) {
+            TypeDefinition definition{};
+            if (!read_type_definition(type_index, definition)) {
+                return false;
+            }
+            for (uint32_t local_pair = 0;
+                 local_pair < definition.interface_offsets_count;
+                 ++local_pair) {
+                const uint8_t *pair = metadata_.record(
+                        kInterfaceOffsets,
+                        static_cast<int64_t>(definition.interface_offsets_start) + local_pair, 8);
+                if (!pair) {
+                    return false;
+                }
+                const int32_t interface_runtime_index = read_value<int32_t>(pair);
+                const int32_t vtable_offset = read_value<int32_t>(pair + 4);
+                if (interface_runtime_index < 0 ||
+                    static_cast<uint32_t>(interface_runtime_index) >=
+                            definition_by_runtime_type.size() ||
+                    vtable_offset < 0) {
+                    continue;
+                }
+                const int32_t interface_type_index =
+                        definition_by_runtime_type[static_cast<uint32_t>(interface_runtime_index)];
+                TypeDefinition interface_definition{};
+                if (interface_type_index < 0 ||
+                    !read_type_definition(interface_type_index, interface_definition)) {
+                    continue;
+                }
+                for (uint32_t local_method = 0;
+                     local_method < interface_definition.method_count;
+                     ++local_method) {
+                    MethodDefinition contract{};
+                    const uint32_t contract_index =
+                            static_cast<uint32_t>(interface_definition.method_start) + local_method;
+                    if (!read_method(contract_index, contract) ||
+                        contract.slot == std::numeric_limits<uint16_t>::max()) {
+                        continue;
+                    }
+                    const int64_t local_vtable =
+                            static_cast<int64_t>(vtable_offset) + contract.slot;
+                    if (local_vtable < 0 ||
+                        static_cast<uint64_t>(local_vtable) >= definition.vtable_count) {
+                        continue;
+                    }
+                    const uint8_t *encoded_record = metadata_.record(
+                            kVtableMethods,
+                            static_cast<int64_t>(definition.vtable_start) + local_vtable, 4);
+                    if (!encoded_record) {
+                        return false;
+                    }
+                    const uint32_t encoded = read_value<uint32_t>(encoded_record);
+                    if ((encoded >> 29U) != kMethodDefinitionUsage) {
+                        continue;
+                    }
+                    const uint32_t implementation_index =
+                            (encoded & kEncodedIndexMask) >> 1U;
+                    if (implementation_index >= kExpectedMethodCount) {
+                        continue;
+                    }
+                    MethodDefinition implementation{};
+                    if (!read_method(implementation_index, implementation)) {
+                        return false;
+                    }
+                    const std::string_view implementation_name =
+                            metadata_.string(implementation.name_index);
+                    const std::string_view contract_name = metadata_.string(contract.name_index);
+                    if (!is_obfuscated_name(implementation_name) ||
+                        !accessor_alias_prefix(contract_name).empty()) {
+                        continue;
+                    }
+                    std::string &inherited = inherited_method_names_[implementation_index];
+                    if (inherited.empty()) {
+                        inherited = contract_name;
+                    } else if (inherited != contract_name) {
+                        ambiguous[implementation_index] = 1;
+                    }
+                }
+            }
+        }
+        for (uint32_t index = 0; index < kExpectedMethodCount; ++index) {
+            if (ambiguous[index]) {
+                inherited_method_names_[index].clear();
+            }
+        }
+
+        std::fill(readable_type_names_.begin(), readable_type_names_.end(), std::string());
+        std::fill(readable_nested_type_names_.begin(), readable_nested_type_names_.end(),
+                  std::string());
+        std::fill(readable_type_name_states_.begin(), readable_type_name_states_.end(), 0);
+        std::fill(readable_nested_type_name_states_.begin(),
+                  readable_nested_type_name_states_.end(), 0);
+        return true;
+    }
+
     bool write_alias_map(const std::string &temporary_path, DumpResult &result) {
+        if (!prepare_alias_catalog()) {
+            LOGE("Failed preparing readable alias catalog");
+            return false;
+        }
         HashingFileBuffer buffer;
         if (!buffer.open(temporary_path)) {
             LOGE("Cannot open %s", temporary_path.c_str());
             return false;
         }
         std::ostream output(&buffer);
-        output << "kind,index,image,owner,owner_alias,token,rva,original,alias,confidence,details\n";
+        output << "kind,index,image,owner,owner_alias,token,rva,original,alias,confidence,source,"
+                  "structural_fingerprint,details\n";
         uint32_t aliases = 0;
-
-        std::vector<std::string> aliases_by_runtime_type(type_count_);
-        std::unordered_map<std::string, std::string> aliases_by_original_name;
-        for (uint32_t type_index = 0;
-             type_index < kExpectedTypeDefinitionCount && !failed_;
-             ++type_index) {
-            TypeDefinition definition{};
-            if (!read_type_definition(type_index, definition) ||
-                definition.byval_type_index < 0 ||
-                static_cast<uint32_t>(definition.byval_type_index) >= type_count_) {
-                failed_ = true;
-                break;
-            }
-            if (is_obfuscated_name(metadata_.string(definition.name_index))) {
-                const std::string alias = type_alias(definition, type_index);
-                aliases_by_runtime_type[static_cast<uint32_t>(definition.byval_type_index)] = alias;
-                aliases_by_original_name.emplace(
-                        std::string(metadata_.string(definition.name_index)), alias);
-            }
-        }
-        const auto type_component = [this, &aliases_by_runtime_type, &aliases_by_original_name](
-                uint32_t runtime_type_index, std::string_view fallback) {
-            if (runtime_type_index < aliases_by_runtime_type.size() &&
-                !aliases_by_runtime_type[runtime_type_index].empty()) {
-                return aliases_by_runtime_type[runtime_type_index];
-            }
-            const std::string runtime_name = type_name(runtime_type_index);
-            const auto structural = aliases_by_original_name.find(alias_key(runtime_name));
-            if (structural != aliases_by_original_name.end()) {
-                return structural->second;
-            }
-            return alias_component(runtime_name, fallback);
+        std::unordered_map<std::string, uint32_t> type_shape_occurrences;
+        const auto type_component = [this](uint32_t runtime_type_index,
+                                           std::string_view fallback) {
+            return alias_component(type_name(runtime_type_index, false, 0, OutputMode::Readable),
+                                   fallback);
         };
 
         for (uint32_t image_index = 0;
@@ -1725,25 +2107,39 @@ private:
                 }
                 const std::string owner = type_name(static_cast<uint32_t>(definition.byval_type_index));
                 const std::string_view raw_type_name = metadata_.string(definition.name_index);
-                const std::string owner_alias =
-                        aliases_by_runtime_type[static_cast<uint32_t>(definition.byval_type_index)]
-                                .empty()
-                        ? owner
-                        : aliases_by_runtime_type[
-                                static_cast<uint32_t>(definition.byval_type_index)];
+                const std::string owner_alias = type_name(
+                        static_cast<uint32_t>(definition.byval_type_index), false, 0,
+                        OutputMode::Readable);
+                const std::string parent = definition.parent_index >= 0
+                                           ? type_name(static_cast<uint32_t>(definition.parent_index))
+                                           : std::string();
+                std::ostringstream type_shape;
+                type_shape << "type|image=" << image_name
+                           << "|flags=" << (definition.flags & 0x0000FFFFU)
+                           << "|bitfield=" << definition.bitfield
+                           << "|parent=" << normalized_structure_name(parent)
+                           << "|generic=" << (definition.generic_container_index >= 0)
+                           << "|fields=" << definition.field_count
+                           << "|methods=" << definition.method_count
+                           << "|properties=" << definition.property_count
+                           << "|events=" << definition.event_count
+                           << "|interfaces=" << definition.interfaces_count;
+                const uint32_t shape_ordinal = type_shape_occurrences[type_shape.str()]++;
+                const std::string type_descriptor =
+                        type_shape.str() + "|ordinal=" + std::to_string(shape_ordinal);
+                type_fingerprints_[type_index] = structural_fingerprint(type_descriptor);
                 if (is_obfuscated_name(raw_type_name)) {
-                    const std::string parent = definition.parent_index >= 0
-                                               ? type_name(static_cast<uint32_t>(definition.parent_index))
-                                               : std::string();
                     const std::string details = "base=" + parent + ";namespace=" +
-                                                std::string(metadata_.string(definition.namespace_index));
+                                                std::string(metadata_.string(definition.namespace_index)) +
+                                                ";shape_ordinal=" +
+                                                std::to_string(shape_ordinal);
                     write_alias_row(output, "type", type_index, image_name, "", "",
                                     definition.token, "-1", raw_type_name,
-                                    type_alias(definition, type_index), details);
+                                    type_aliases_[type_index], details,
+                                    AliasConfidence::Structural, AliasSource::MetadataIndex,
+                                    type_descriptor);
                     ++aliases;
                 }
-
-                std::vector<std::string_view> method_roles(definition.method_count);
 
                 for (uint32_t local = 0; local < definition.field_count; ++local) {
                     const uint32_t field_index = static_cast<uint32_t>(definition.field_start) + local;
@@ -1754,7 +2150,9 @@ private:
                         break;
                     }
                     const std::string_view name = metadata_.string(field.name_index);
-                    if (!is_obfuscated_name(name)) {
+                    std::string_view backing_subject;
+                    const bool backing_field = obfuscated_backing_field(name, backing_subject);
+                    if (!is_obfuscated_name(name) && !backing_field) {
                         continue;
                     }
                     const RuntimeType runtime = runtime_type(static_cast<uint32_t>(field.type_index));
@@ -1765,16 +2163,86 @@ private:
                                            ? -1
                                            : field_offset(type_index, local,
                                                           definition.is_value_type(), is_static);
-                    const std::string alias = "Field_" +
-                                              type_component(
-                                                      static_cast<uint32_t>(field.type_index),
-                                                      "Value") +
-                                              '_' + alias_index(field_index);
-                    const std::string details = "type=" + field_type + ";static=" +
-                                                (is_static ? "true" : "false") + ";offset=" +
-                                                (offset < 0 ? "-1" : hex_value(offset));
+                    std::string alias;
+                    AliasConfidence field_confidence = AliasConfidence::Structural;
+                    AliasSource field_source = AliasSource::MetadataIndex;
+                    int32_t backing_property_index = -1;
+                    if (backing_field) {
+                        for (uint32_t property_local = 0;
+                             property_local < definition.property_count;
+                             ++property_local) {
+                            PropertyDefinition property{};
+                            const uint32_t property_index =
+                                    static_cast<uint32_t>(definition.property_start) +
+                                    property_local;
+                            if (!read_property(property_index, property)) {
+                                failed_ = true;
+                                break;
+                            }
+                            if (metadata_.string(property.name_index) != backing_subject) {
+                                continue;
+                            }
+                            std::string inherited_subject;
+                            for (const int32_t relative : {property.get, property.set}) {
+                                if (relative < 0 ||
+                                    static_cast<uint32_t>(relative) >=
+                                            definition.method_count) {
+                                    continue;
+                                }
+                                const uint32_t accessor_index = static_cast<uint32_t>(
+                                        definition.method_start + relative);
+                                inherited_subject = accessor_subject(
+                                        inherited_method_names_[accessor_index]);
+                                if (!inherited_subject.empty()) {
+                                    break;
+                                }
+                            }
+                            const bool inherited = !inherited_subject.empty();
+                            const std::string property_alias = inherited
+                                                               ? inherited_subject + "__" +
+                                                                 alias_index(property_index)
+                                                               : "Property_" +
+                                                                 type_component(
+                                                                         static_cast<uint32_t>(
+                                                                                 field.type_index),
+                                                                         "Value") +
+                                                                 "__" +
+                                                                 alias_index(property_index);
+                            alias = property_alias + "__BackingField";
+                            field_confidence = inherited ? AliasConfidence::Inherited
+                                                         : AliasConfidence::Guess;
+                            field_source = inherited ? AliasSource::InterfaceVtable
+                                                     : AliasSource::MetadataAccessor;
+                            backing_property_index = static_cast<int32_t>(property_index);
+                            break;
+                        }
+                        if (failed_) {
+                            break;
+                        }
+                    }
+                    if (alias.empty()) {
+                        alias = "Field_" +
+                                type_component(static_cast<uint32_t>(field.type_index), "Value") +
+                                "__" + alias_index(field_index);
+                    }
+                    field_aliases_[field_index] = alias;
+                    std::string details = "type=" + field_type + ";static=" +
+                                          (is_static ? "true" : "false") + ";offset=" +
+                                          (offset < 0 ? "-1" : hex_value(offset));
+                    if (backing_property_index >= 0) {
+                        details += ";backing_property_index=" +
+                                   std::to_string(backing_property_index);
+                    }
+                    const std::string descriptor = type_fingerprints_[type_index] +
+                                                   "|field|local=" + std::to_string(local) +
+                                                   "|type=" +
+                                                   normalized_structure_name(field_type) +
+                                                   "|attrs=" +
+                                                   std::to_string(runtime.attrs) + "|offset=" +
+                                                   std::to_string(offset);
                     write_alias_row(output, "field", field_index, image_name, owner, owner_alias,
-                                    field.token, "-1", name, alias, details);
+                                    field.token, "-1", name, alias, details,
+                                    field_confidence, field_source, descriptor);
                     ++aliases;
                 }
 
@@ -1787,14 +2255,6 @@ private:
                         break;
                     }
                     const std::string_view name = metadata_.string(property.name_index);
-                    if (property.get >= 0 &&
-                        static_cast<uint32_t>(property.get) < method_roles.size()) {
-                        method_roles[static_cast<uint32_t>(property.get)] = "Getter";
-                    }
-                    if (property.set >= 0 &&
-                        static_cast<uint32_t>(property.set) < method_roles.size()) {
-                        method_roles[static_cast<uint32_t>(property.set)] = "Setter";
-                    }
                     if (!is_obfuscated_name(name)) {
                         continue;
                     }
@@ -1825,16 +2285,52 @@ private:
                         break;
                     }
                     const std::string value_type = type_name(static_cast<uint32_t>(property_type));
-                    const std::string alias = "Property_" +
-                                              type_component(
-                                                      static_cast<uint32_t>(property_type),
-                                                      "Value") +
-                                              '_' + alias_index(property_index);
+                    std::string inherited_subject;
+                    for (const int32_t relative : {property.get, property.set}) {
+                        if (relative < 0 ||
+                            static_cast<uint32_t>(relative) >= definition.method_count) {
+                            continue;
+                        }
+                        const uint32_t accessor_index =
+                                static_cast<uint32_t>(definition.method_start + relative);
+                        if (accessor_index < inherited_method_names_.size()) {
+                            inherited_subject = accessor_subject(
+                                    inherited_method_names_[accessor_index]);
+                            if (!inherited_subject.empty()) {
+                                break;
+                            }
+                        }
+                    }
+                    const bool inherited = !inherited_subject.empty();
+                    const std::string alias = inherited
+                                              ? inherited_subject + "__" +
+                                                alias_index(property_index)
+                                              : "Property_" +
+                                                type_component(
+                                                        static_cast<uint32_t>(property_type),
+                                                        "Value") +
+                                                "__" + alias_index(property_index);
+                    property_aliases_[property_index] = alias;
+                    property_confidences_[property_index] = inherited
+                                                              ? AliasConfidence::Inherited
+                                                              : AliasConfidence::Guess;
+                    property_sources_[property_index] = inherited
+                                                        ? AliasSource::InterfaceVtable
+                                                        : AliasSource::MetadataAccessor;
                     const std::string details = "type=" + value_type + ";get=" +
                                                 std::to_string(property.get) + ";set=" +
                                                 std::to_string(property.set);
+                    const std::string descriptor = type_fingerprints_[type_index] +
+                                                   "|property|local=" + std::to_string(local) +
+                                                   "|type=" +
+                                                   normalized_structure_name(value_type) +
+                                                   "|get=" +
+                                                   std::to_string(property.get >= 0) + "|set=" +
+                                                   std::to_string(property.set >= 0);
                     write_alias_row(output, "property", property_index, image_name, owner,
-                                    owner_alias, property.token, "-1", name, alias, details);
+                                    owner_alias, property.token, "-1", name, alias, details,
+                                    property_confidences_[property_index],
+                                    property_sources_[property_index], descriptor);
                     ++aliases;
                 }
 
@@ -1847,31 +2343,52 @@ private:
                         break;
                     }
                     const std::string_view name = metadata_.string(event.name_index);
-                    if (event.add >= 0 && static_cast<uint32_t>(event.add) < method_roles.size()) {
-                        method_roles[static_cast<uint32_t>(event.add)] = "EventAdd";
-                    }
-                    if (event.remove >= 0 &&
-                        static_cast<uint32_t>(event.remove) < method_roles.size()) {
-                        method_roles[static_cast<uint32_t>(event.remove)] = "EventRemove";
-                    }
-                    if (event.raise >= 0 &&
-                        static_cast<uint32_t>(event.raise) < method_roles.size()) {
-                        method_roles[static_cast<uint32_t>(event.raise)] = "EventRaise";
-                    }
                     if (!is_obfuscated_name(name)) {
                         continue;
                     }
                     const std::string event_type = type_name(static_cast<uint32_t>(event.type_index));
-                    const std::string alias = "Event_" +
-                                              type_component(
-                                                      static_cast<uint32_t>(event.type_index),
-                                                      "Handler") +
-                                              '_' + alias_index(event_index);
+                    std::string inherited_subject;
+                    for (const int32_t relative : {event.add, event.remove, event.raise}) {
+                        if (relative < 0 ||
+                            static_cast<uint32_t>(relative) >= definition.method_count) {
+                            continue;
+                        }
+                        const uint32_t accessor_index =
+                                static_cast<uint32_t>(definition.method_start + relative);
+                        if (accessor_index < inherited_method_names_.size()) {
+                            inherited_subject = accessor_subject(
+                                    inherited_method_names_[accessor_index]);
+                            if (!inherited_subject.empty()) {
+                                break;
+                            }
+                        }
+                    }
+                    const bool inherited = !inherited_subject.empty();
+                    const std::string alias = inherited
+                                              ? inherited_subject + "__" + alias_index(event_index)
+                                              : "Event_" +
+                                                type_component(
+                                                        static_cast<uint32_t>(event.type_index),
+                                                        "Handler") +
+                                                "__" + alias_index(event_index);
+                    event_aliases_[event_index] = alias;
+                    event_confidences_[event_index] = inherited
+                                                      ? AliasConfidence::Inherited
+                                                      : AliasConfidence::Guess;
+                    event_sources_[event_index] = inherited
+                                                  ? AliasSource::InterfaceVtable
+                                                  : AliasSource::MetadataAccessor;
                     const std::string details = "type=" + event_type + ";add=" +
                                                 std::to_string(event.add) + ";remove=" +
                                                 std::to_string(event.remove);
+                    const std::string descriptor = type_fingerprints_[type_index] +
+                                                   "|event|local=" + std::to_string(local) +
+                                                   "|type=" +
+                                                   normalized_structure_name(event_type);
                     write_alias_row(output, "event", event_index, image_name, owner, owner_alias,
-                                    event.token, "-1", name, alias, details);
+                                    event.token, "-1", name, alias, details,
+                                    event_confidences_[event_index],
+                                    event_sources_[event_index], descriptor);
                     ++aliases;
                 }
 
@@ -1884,19 +2401,11 @@ private:
                         break;
                     }
                     const std::string_view name = metadata_.string(method.name_index);
-                    std::string prefix;
-                    if (is_obfuscated_name(name)) {
-                        prefix = method_roles[local].empty()
-                                 ? "Method"
-                                 : std::string(method_roles[local]);
-                    } else {
-                        prefix = accessor_alias_prefix(name);
-                    }
-                    if (prefix.empty()) {
-                        continue;
-                    }
                     const std::string return_type = type_name(static_cast<uint32_t>(method.return_type));
                     std::string signature = return_type + " " + std::string(name) + '(';
+                    std::string signature_shape = normalized_structure_name(return_type) + '(';
+                    std::vector<ParameterDefinition> parameters;
+                    parameters.reserve(method.parameter_count);
                     for (uint32_t parameter_index = 0;
                          parameter_index < method.parameter_count;
                          ++parameter_index) {
@@ -1908,28 +2417,155 @@ private:
                             failed_ = true;
                             break;
                         }
+                        parameters.push_back(parameter);
                         if (parameter_index) {
                             signature += ", ";
+                            signature_shape += ',';
                         }
-                        signature += type_name(static_cast<uint32_t>(parameter.type_index));
+                        const std::string parameter_type =
+                                type_name(static_cast<uint32_t>(parameter.type_index));
+                        signature += parameter_type;
+                        signature_shape += normalized_structure_name(parameter_type);
                     }
                     signature += ')';
+                    signature_shape += ')';
+                    if (failed_) {
+                        break;
+                    }
                     const uintptr_t pointer = method_pointer(module->second, method);
                     const std::string rva = pointer ? hex_value(pointer - base_) : "-1";
-                    std::string alias = prefix;
-                    if (prefix == "Method" || prefix == "Getter") {
-                        alias += '_' + type_component(
-                                static_cast<uint32_t>(method.return_type), "Value");
+
+                    MethodRole role = method_roles_[method_index];
+                    if (role == MethodRole::None) {
+                        const std::string prefix = accessor_alias_prefix(name);
+                        if (prefix == "Getter") role = MethodRole::Getter;
+                        if (prefix == "Setter") role = MethodRole::Setter;
+                        if (prefix == "EventAdd") role = MethodRole::EventAdd;
+                        if (prefix == "EventRemove") role = MethodRole::EventRemove;
+                        if (prefix == "EventRaise") role = MethodRole::EventRaise;
                     }
-                    alias += '_' + alias_index(method_index);
-                    const std::string details = "parameters=" +
-                                                std::to_string(method.parameter_count) +
-                                                ";signature=" + signature;
-                    write_alias_row(output, "method", method_index, image_name, owner, owner_alias,
-                                    method.token, rva, name, alias, details);
-                    ++aliases;
+                    method_roles_[method_index] = role;
+                    const char *role_name = "method";
+                    switch (role) {
+                        case MethodRole::Getter: role_name = "getter"; break;
+                        case MethodRole::Setter: role_name = "setter"; break;
+                        case MethodRole::EventAdd: role_name = "event_add"; break;
+                        case MethodRole::EventRemove: role_name = "event_remove"; break;
+                        case MethodRole::EventRaise: role_name = "event_raise"; break;
+                        default: break;
+                    }
+                    const std::string method_descriptor = type_fingerprints_[type_index] +
+                                                          "|method|local=" +
+                                                          std::to_string(local) + "|signature=" +
+                                                          signature_shape + "|flags=" +
+                                                          std::to_string(method.flags) + "|slot=" +
+                                                          std::to_string(method.slot) + "|role=" +
+                                                          role_name;
+
+                    if (!accessor_alias_prefix(name).empty()) {
+                        std::string alias;
+                        if (!inherited_method_names_[method_index].empty()) {
+                            alias = inherited_member_alias(
+                                    inherited_method_names_[method_index], method_index);
+                            method_confidences_[method_index] = AliasConfidence::Inherited;
+                            method_sources_[method_index] = AliasSource::InterfaceVtable;
+                        } else {
+                            uint32_t subject_type = static_cast<uint32_t>(method.return_type);
+                            if (role != MethodRole::Getter && !parameters.empty()) {
+                                subject_type = static_cast<uint32_t>(parameters.front().type_index);
+                            }
+                            const std::string subject = type_component(subject_type, "Value");
+                            switch (role) {
+                                case MethodRole::Getter: alias = "Get" + subject; break;
+                                case MethodRole::Setter: alias = "Set" + subject; break;
+                                case MethodRole::EventAdd: alias = "Add" + subject; break;
+                                case MethodRole::EventRemove: alias = "Remove" + subject; break;
+                                case MethodRole::EventRaise: alias = "Raise" + subject; break;
+                                default: alias = "Method_" + subject; break;
+                            }
+                            alias += "__" + alias_index(method_index);
+                            method_confidences_[method_index] = role == MethodRole::None
+                                                               ? AliasConfidence::Structural
+                                                               : AliasConfidence::Guess;
+                            method_sources_[method_index] = role == MethodRole::None
+                                                           ? AliasSource::MetadataIndex
+                                                           : AliasSource::MetadataAccessor;
+                        }
+                        method_aliases_[method_index] = alias;
+                        std::string details = "parameters=" +
+                                              std::to_string(method.parameter_count) +
+                                              ";role=" + role_name + ";signature=" + signature;
+                        if (!inherited_method_names_[method_index].empty()) {
+                            details += ";contract=" + inherited_method_names_[method_index];
+                        }
+                        write_alias_row(output, "method", method_index, image_name, owner,
+                                        owner_alias, method.token, rva, name, alias, details,
+                                        method_confidences_[method_index],
+                                        method_sources_[method_index], method_descriptor);
+                        ++aliases;
+                    }
+
+                    for (uint32_t parameter_index = 0;
+                         parameter_index < parameters.size();
+                         ++parameter_index) {
+                        const ParameterDefinition &parameter = parameters[parameter_index];
+                        const std::string_view parameter_name =
+                                metadata_.string(parameter.name_index);
+                        if (!is_obfuscated_name(parameter_name)) {
+                            continue;
+                        }
+                        const uint32_t global_parameter_index =
+                                static_cast<uint32_t>(method.parameter_start) + parameter_index;
+                        const std::string parameter_alias =
+                                "arg" + std::to_string(parameter_index);
+                        const std::string parameter_type =
+                                type_name(static_cast<uint32_t>(parameter.type_index));
+                        const std::string details = "method_index=" +
+                                                    std::to_string(method_index) +
+                                                    ";method=" + std::string(name) +
+                                                    ";position=" +
+                                                    std::to_string(parameter_index) +
+                                                    ";type=" + parameter_type;
+                        const std::string descriptor = method_descriptor + "|parameter|position=" +
+                                                       std::to_string(parameter_index) + "|type=" +
+                                                       normalized_structure_name(parameter_type);
+                        write_alias_row(output, "parameter", global_parameter_index, image_name,
+                                        owner, owner_alias, parameter.token, rva, parameter_name,
+                                        parameter_alias, details, AliasConfidence::Exact,
+                                        AliasSource::ParameterPosition, descriptor);
+                        ++aliases;
+                    }
                 }
             }
+        }
+
+        for (uint32_t index = 0;
+             !failed_ && index < metadata_.count(kGenericParameters);
+             ++index) {
+            GenericParameterDefinition parameter{};
+            if (!read_generic_parameter(index, parameter)) {
+                failed_ = true;
+                break;
+            }
+            const std::string_view original = metadata_.string(parameter.name_index);
+            if (!is_obfuscated_name(original)) {
+                continue;
+            }
+            const std::string alias = "T" + std::to_string(parameter.index_in_owner);
+            const std::string details = "owner_index=" + std::to_string(parameter.owner_index) +
+                                        ";position=" +
+                                        std::to_string(parameter.index_in_owner) +
+                                        ";constraints=" +
+                                        std::to_string(parameter.constraints_count);
+            const std::string descriptor = "generic_parameter|owner=" +
+                                           std::to_string(parameter.owner_index) +
+                                           "|position=" +
+                                           std::to_string(parameter.index_in_owner) +
+                                           "|flags=" + std::to_string(parameter.flags);
+            write_alias_row(output, "generic_parameter", index, "", "", "", 0, "-1",
+                            original, alias, details, AliasConfidence::Exact,
+                            AliasSource::GenericPosition, descriptor);
+            ++aliases;
         }
 
         output.flush();
@@ -2053,8 +2689,27 @@ private:
                 module.method_pointers + static_cast<size_t>(index - 1) * sizeof(uint64_t)));
     }
 
+    static std::string_view member_display_name(std::string_view original,
+                                                uint32_t index,
+                                                const std::vector<std::string> &aliases,
+                                                OutputMode mode) {
+        if (mode == OutputMode::Readable && index < aliases.size() && !aliases[index].empty()) {
+            return aliases[index];
+        }
+        return original;
+    }
+
+    static std::string parameter_display_name(std::string_view original,
+                                              uint32_t position,
+                                              OutputMode mode) {
+        if (mode == OutputMode::Readable && is_obfuscated_name(original)) {
+            return "arg" + std::to_string(position);
+        }
+        return std::string(original);
+    }
+
     bool write_fields(std::ostream &output, uint32_t type_index,
-                      const TypeDefinition &definition) {
+                      const TypeDefinition &definition, OutputMode mode) {
         if (!definition.field_count) {
             return true;
         }
@@ -2082,8 +2737,9 @@ private:
                     output << "readonly ";
                 }
             }
-            output << type_name(static_cast<uint32_t>(field.type_index)) << ' '
-                   << metadata_.string(field.name_index);
+            output << type_name(static_cast<uint32_t>(field.type_index), false, 0, mode) << ' '
+                   << member_display_name(metadata_.string(field.name_index),
+                                          static_cast<uint32_t>(field_index), field_aliases_, mode);
             if (!write_default_value(output, field_defaults_, field_index, true)) {
                 return false;
             }
@@ -2100,7 +2756,8 @@ private:
         return !failed_;
     }
 
-    bool write_properties(std::ostream &output, const TypeDefinition &definition) {
+    bool write_properties(std::ostream &output, const TypeDefinition &definition,
+                          OutputMode mode) {
         if (!definition.property_count) {
             return true;
         }
@@ -2127,7 +2784,12 @@ private:
                 }
                 property_type = parameter.type_index;
             } else {
-                output << "\t// unknown property " << metadata_.string(property.name_index) << "\n";
+                const uint32_t property_index =
+                        static_cast<uint32_t>(definition.property_start) + local;
+                output << "\t// unknown property "
+                       << member_display_name(metadata_.string(property.name_index), property_index,
+                                              property_aliases_, mode)
+                       << "\n";
                 continue;
             }
             if (property_type < 0 || static_cast<uint32_t>(property_type) >= type_count_) {
@@ -2136,8 +2798,12 @@ private:
             output << "\t// Token: 0x" << std::hex << std::uppercase << property.token
                    << std::dec << std::nouppercase << "\n\t";
             write_method_modifiers(output, accessor.flags);
-            output << type_name(static_cast<uint32_t>(property_type)) << ' '
-                   << metadata_.string(property.name_index) << " { ";
+            const uint32_t property_index =
+                    static_cast<uint32_t>(definition.property_start) + local;
+            output << type_name(static_cast<uint32_t>(property_type), false, 0, mode) << ' '
+                   << member_display_name(metadata_.string(property.name_index), property_index,
+                                          property_aliases_, mode)
+                   << " { ";
             if (property.get >= 0) {
                 output << "get; ";
             }
@@ -2150,7 +2816,7 @@ private:
         return !failed_;
     }
 
-    bool write_events(std::ostream &output, const TypeDefinition &definition) {
+    bool write_events(std::ostream &output, const TypeDefinition &definition, OutputMode mode) {
         if (!definition.event_count) {
             return true;
         }
@@ -2180,15 +2846,19 @@ private:
             if (has_accessor) {
                 write_method_modifiers(output, accessor.flags);
             }
-            output << "event " << type_name(static_cast<uint32_t>(event.type_index)) << ' '
-                   << metadata_.string(event.name_index) << ";\n";
+            const uint32_t event_index = static_cast<uint32_t>(definition.event_start) + local;
+            output << "event " << type_name(static_cast<uint32_t>(event.type_index), false, 0,
+                                             mode)
+                   << ' ' << member_display_name(metadata_.string(event.name_index), event_index,
+                                                 event_aliases_, mode)
+                   << ";\n";
             ++written_events_;
         }
         return !failed_;
     }
 
     bool write_methods(std::ostream &output, const TypeDefinition &definition,
-                       const ModuleInfo &module) {
+                       const ModuleInfo &module, OutputMode mode) {
         if (!definition.method_count) {
             return true;
         }
@@ -2219,10 +2889,12 @@ private:
             if (return_type.byref) {
                 output << "ref ";
             }
-            output << type_name(static_cast<uint32_t>(method.return_type)) << ' '
-                   << metadata_.string(method.name_index);
+            const uint32_t method_index = static_cast<uint32_t>(definition.method_start) + local;
+            output << type_name(static_cast<uint32_t>(method.return_type), false, 0, mode) << ' '
+                   << member_display_name(metadata_.string(method.name_index), method_index,
+                                          method_aliases_, mode);
             if (method.generic_container_index >= 0) {
-                output << generic_parameters(method.generic_container_index);
+                output << generic_parameters(method.generic_container_index, mode);
             }
             output << '(';
 
@@ -2261,14 +2933,15 @@ private:
                 }
                 const int32_t global_parameter_index =
                         method.parameter_start + static_cast<int32_t>(parameter_index);
-                output << type_name(static_cast<uint32_t>(parameter.type_index)) << ' '
-                       << metadata_.string(parameter.name_index);
+                output << type_name(static_cast<uint32_t>(parameter.type_index), false, 0, mode)
+                       << ' ' << parameter_display_name(metadata_.string(parameter.name_index),
+                                                       parameter_index, mode);
                 if (!write_default_value(output, parameter_defaults_, global_parameter_index, false)) {
                     return false;
                 }
             }
             output << ')';
-            if (!write_generic_constraints(output, method.generic_container_index, " ")) {
+            if (!write_generic_constraints(output, method.generic_container_index, " ", mode)) {
                 return false;
             }
             const bool declaration_only =
@@ -2280,7 +2953,7 @@ private:
     }
 
     bool write_type(std::ostream &output, const std::string &image_name,
-                    int64_t type_index, const ModuleInfo &module) {
+                    int64_t type_index, const ModuleInfo &module, OutputMode mode) {
         TypeDefinition definition{};
         if (!read_type_definition(type_index, definition) || definition.byval_type_index < 0 ||
             static_cast<uint32_t>(definition.byval_type_index) >= type_count_) {
@@ -2292,11 +2965,12 @@ private:
                << "\n// Token: 0x" << std::hex << std::uppercase << definition.token
                << " TypeDefIndex: " << std::dec << type_index << std::nouppercase << "\n";
         write_type_modifiers(output, definition);
-        output << type_name(static_cast<uint32_t>(definition.byval_type_index));
+        output << type_name(static_cast<uint32_t>(definition.byval_type_index), false, 0, mode);
 
         std::vector<std::string> extends;
         if (!definition.is_value_type() && !definition.is_enum() && definition.parent_index >= 0) {
-            const std::string parent = type_name(static_cast<uint32_t>(definition.parent_index));
+            const std::string parent = type_name(static_cast<uint32_t>(definition.parent_index),
+                                                 false, 0, mode);
             if (parent != "object" && parent != "Object") {
                 extends.push_back(parent);
             }
@@ -2311,7 +2985,7 @@ private:
             if (runtime_index < 0 || static_cast<uint32_t>(runtime_index) >= type_count_) {
                 return false;
             }
-            extends.push_back(type_name(static_cast<uint32_t>(runtime_index)));
+            extends.push_back(type_name(static_cast<uint32_t>(runtime_index), false, 0, mode));
         }
         if (!extends.empty()) {
             output << " : " << extends.front();
@@ -2319,14 +2993,14 @@ private:
                 output << ", " << extends[index];
             }
         }
-        if (!write_generic_constraints(output, definition.generic_container_index, "\n")) {
+        if (!write_generic_constraints(output, definition.generic_container_index, "\n", mode)) {
             return false;
         }
         output << "\n{";
-        if (!write_fields(output, static_cast<uint32_t>(type_index), definition) ||
-            !write_properties(output, definition) ||
-            !write_events(output, definition) ||
-            !write_methods(output, definition, module)) {
+        if (!write_fields(output, static_cast<uint32_t>(type_index), definition, mode) ||
+            !write_properties(output, definition, mode) ||
+            !write_events(output, definition, mode) ||
+            !write_methods(output, definition, module, mode)) {
             return false;
         }
         output << "}\n";
@@ -2348,8 +3022,26 @@ private:
     std::unordered_map<int32_t, DefaultValueDefinition> parameter_defaults_;
     std::vector<std::string> type_names_;
     std::vector<std::string> nested_type_names_;
+    std::vector<std::string> readable_type_names_;
+    std::vector<std::string> readable_nested_type_names_;
     std::vector<uint8_t> type_name_states_;
     std::vector<uint8_t> nested_type_name_states_;
+    std::vector<uint8_t> readable_type_name_states_;
+    std::vector<uint8_t> readable_nested_type_name_states_;
+    std::vector<std::string> type_aliases_;
+    std::vector<std::string> field_aliases_;
+    std::vector<std::string> method_aliases_;
+    std::vector<std::string> property_aliases_;
+    std::vector<std::string> event_aliases_;
+    std::vector<std::string> inherited_method_names_;
+    std::vector<MethodRole> method_roles_;
+    std::vector<AliasConfidence> method_confidences_;
+    std::vector<AliasSource> method_sources_;
+    std::vector<AliasConfidence> property_confidences_;
+    std::vector<AliasSource> property_sources_;
+    std::vector<AliasConfidence> event_confidences_;
+    std::vector<AliasSource> event_sources_;
+    std::vector<std::string> type_fingerprints_;
     bool failed_ = false;
     DumpStats stats_{};
     uint32_t written_types_ = 0;
@@ -2382,10 +3074,11 @@ bool generate_dump_cs(const void *libunity_base,
     }
     const std::string files_dir = std::string(game_data_dir) + "/files/";
     const std::string path = files_dir + "dump.cs";
+    const std::string readable_path = files_dir + "dump-readable.cs";
     const std::string aliases_path = files_dir + "deobfuscation-map.csv";
-    LOGI("Generating dump.cs without exported IL2CPP APIs");
+    LOGI("Generating canonical and readable dumps without exported IL2CPP APIs");
     DumpGenerator generator(libunity_base, metadata, false);
-    return generator.generate(path, aliases_path, result);
+    return generator.generate(path, readable_path, aliases_path, result);
 }
 
 } // namespace standoff2

@@ -38,12 +38,15 @@ constexpr char kExpectedMetadataSha256[] =
         "4d7051dae8ef04b372473294983bc5d5e36b0f1d42d86bfd4b244ac5effb5e78";
 constexpr uint64_t kExpectedDumpSize = 41732992;
 constexpr char kExpectedDumpSha256[] =
-        "81dae03d426bee818b995facf6524bf5ef510c7e73a0330f9c2feea6426a6ca4";
-constexpr uint32_t kExpectedStructuralAliases = 95592;
-constexpr uint64_t kExpectedAliasMapSize = 18678516;
+        "bd9d6cacf5b92c62ed6e0845463239195eb95f8cfd307933cb50008384776d7c";
+constexpr uint64_t kExpectedReadableDumpSize = 42209966;
+constexpr char kExpectedReadableDumpSha256[] =
+        "431f10434621cabc54d0d830b5b9889c9ecdf6be6bc353116302483ea0ea49b7";
+constexpr uint32_t kExpectedStructuralAliases = 107506;
+constexpr uint64_t kExpectedAliasMapSize = 27173921;
 constexpr char kExpectedAliasMapSha256[] =
-        "0d2fb9a046fe6b0cc277046b384fb7ae13e09be5493fd92affbcabf21baac924";
-constexpr char kModuleVersion[] = "v1.3.0";
+        "6770faaae2e26b9f4571237c3bfc4f6e2fdc92164c9d060a70ef386625823a30";
+constexpr char kModuleVersion[] = "v1.4.0";
 constexpr uint32_t kExpectedTypes = 32644;
 constexpr uint32_t kExpectedMethods = 194219;
 constexpr uint32_t kExpectedFields = 119744;
@@ -76,6 +79,7 @@ struct OutputPaths {
             : files_dir(std::string(game_data_dir) + "/files/"),
               metadata(files_dir + "global-metadata.dat"),
               dump(files_dir + "dump.cs"),
+              readable_dump(files_dir + "dump-readable.cs"),
               aliases(files_dir + "deobfuscation-map.csv"),
               info(files_dir + "so2-dump-info.txt"),
               error(files_dir + "so2-dump-error.txt"),
@@ -85,6 +89,7 @@ struct OutputPaths {
     std::string files_dir;
     std::string metadata;
     std::string dump;
+    std::string readable_dump;
     std::string aliases;
     std::string info;
     std::string error;
@@ -110,6 +115,7 @@ void remove_file(const std::string &path) {
 void cleanup_temporary_outputs(const OutputPaths &paths) {
     remove_file(paths.metadata + ".tmp");
     remove_file(paths.dump + ".tmp");
+    remove_file(paths.readable_dump + ".tmp");
     remove_file(paths.aliases + ".tmp");
     remove_file(paths.info + ".tmp");
     remove_file(paths.error + ".tmp");
@@ -119,6 +125,7 @@ void cleanup_all_outputs(const OutputPaths &paths) {
     cleanup_temporary_outputs(paths);
     remove_file(paths.metadata);
     remove_file(paths.dump);
+    remove_file(paths.readable_dump);
     remove_file(paths.aliases);
     remove_file(paths.info);
 }
@@ -273,6 +280,9 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
         !value_is(values, "dump_cs", paths.dump) ||
         !number_is(values, "dump_cs_size", kExpectedDumpSize) ||
         !value_is(values, "dump_cs_sha256", kExpectedDumpSha256) ||
+        !value_is(values, "readable_dump", paths.readable_dump) ||
+        !number_is(values, "readable_dump_size", kExpectedReadableDumpSize) ||
+        !value_is(values, "readable_dump_sha256", kExpectedReadableDumpSha256) ||
         !value_is(values, "deobfuscation_map", paths.aliases) ||
         !number_is(values, "deobfuscation_map_size", kExpectedAliasMapSize) ||
         !value_is(values, "deobfuscation_map_sha256", kExpectedAliasMapSha256) ||
@@ -290,6 +300,7 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path) {
     }
     return recorded_size_matches(values, "metadata_size", paths.metadata) &&
            recorded_size_matches(values, "dump_cs_size", paths.dump) &&
+           recorded_size_matches(values, "readable_dump_size", paths.readable_dump) &&
            recorded_size_matches(values, "deobfuscation_map_size", paths.aliases);
 }
 
@@ -632,16 +643,19 @@ bool dump_protected_metadata(const void *libunity_base,
     if (!generate_dump_cs(libunity_base, metadata, game_data_dir, result)) {
         LOGE("Failed generating %s", paths.dump.c_str());
         return fail("dump_generation_failed",
-                    "Failed generating dump.cs or structural alias map");
+                    "Failed generating canonical dump, readable dump, or alias map");
     }
     if (result.dump_size != kExpectedDumpSize ||
         result.dump_sha256 != kExpectedDumpSha256 ||
+        result.readable_dump_size != kExpectedReadableDumpSize ||
+        result.readable_dump_sha256 != kExpectedReadableDumpSha256 ||
         result.aliases != kExpectedStructuralAliases ||
         result.aliases_size != kExpectedAliasMapSize ||
         result.aliases_sha256 != kExpectedAliasMapSha256) {
         std::ostringstream message;
         message << "Generated output fingerprint mismatch: dump=" << result.dump_size << '/'
-                << result.dump_sha256 << " aliases=" << result.aliases << '/'
+                << result.dump_sha256 << " readable=" << result.readable_dump_size << '/'
+                << result.readable_dump_sha256 << " aliases=" << result.aliases << '/'
                 << result.aliases_size << '/' << result.aliases_sha256;
         LOGE("%s", message.str().c_str());
         return fail("output_fingerprint_mismatch", message.str());
@@ -674,12 +688,16 @@ bool dump_protected_metadata(const void *libunity_base,
          << "dump_cs=" << paths.dump << "\n"
          << "dump_cs_size=" << result.dump_size << "\n"
          << "dump_cs_sha256=" << result.dump_sha256 << "\n"
+         << "readable_dump=" << paths.readable_dump << "\n"
+         << "readable_dump_size=" << result.readable_dump_size << "\n"
+         << "readable_dump_sha256=" << result.readable_dump_sha256 << "\n"
          << "deobfuscation_map=" << paths.aliases << "\n"
          << "deobfuscation_map_size=" << result.aliases_size << "\n"
          << "deobfuscation_map_sha256=" << result.aliases_sha256 << "\n"
          << "structural_aliases=" << result.aliases << "\n"
-         << "obfuscation_pattern=15-uppercase-A-through-H\n"
-         << "alias_confidence=structural\n"
+         << "obfuscation_pattern=15-uppercase-A-through-H-with-compiler-wrappers\n"
+         << "alias_confidence=exact,inherited,structural,guess\n"
+         << "structural_fingerprint=sha256-96\n"
          << "types=" << result.stats.types << "\n"
          << "methods=" << result.stats.methods << "\n"
          << "fields=" << result.stats.fields << "\n"
@@ -699,8 +717,9 @@ bool dump_protected_metadata(const void *libunity_base,
         LOGW("Cannot consume successful force-redump marker %s", paths.force.c_str());
     }
     remove_file(paths.error);
-    LOGI("so2_dumper wrote verified outputs: metadata=%zu bytes dump.cs=%llu bytes aliases=%u",
-         metadata.size(), static_cast<unsigned long long>(result.dump_size), result.aliases);
+    LOGI("so2_dumper wrote verified outputs: metadata=%zu dump=%llu readable=%llu aliases=%u",
+         metadata.size(), static_cast<unsigned long long>(result.dump_size),
+         static_cast<unsigned long long>(result.readable_dump_size), result.aliases);
     return true;
 }
 
