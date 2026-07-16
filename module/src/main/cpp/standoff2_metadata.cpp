@@ -3,12 +3,18 @@
 #include "standoff2_metadata.h"
 
 #include "log.h"
+#include "sha256.h"
 #include "standoff2_dump.h"
 
+#include <array>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace standoff2 {
@@ -20,6 +26,13 @@ constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
 constexpr size_t kSectionCount = 31;
 constexpr size_t kHeaderSize = 8 + kSectionCount * 12;
 constexpr size_t kExpectedOutputSize = 23788108;
+constexpr uint64_t kExpectedLibunitySize = 183242048;
+constexpr char kExpectedLibunitySha256[] =
+        "2927ed2e4a8ca24632ae15e322f05d0566338a50b4b18af7aa14cb10b31dc7ed";
+constexpr char kExpectedMetadataSha256[] =
+        "4d7051dae8ef04b372473294983bc5d5e36b0f1d42d86bfd4b244ac5effb5e78";
+constexpr uint32_t kRuntimeReadyAttempts = 120;
+constexpr useconds_t kRuntimeReadyDelayUs = 250000;
 
 using Transform = void (*)(const uint8_t *, uint8_t *);
 
@@ -32,6 +45,58 @@ struct SectionSpec {
     uint16_t output_record_size;
     Transform transform;
 };
+
+struct OutputPaths {
+    explicit OutputPaths(const char *game_data_dir)
+            : files_dir(std::string(game_data_dir) + "/files/"),
+              metadata(files_dir + "global-metadata.dat"),
+              dump(files_dir + "dump.cs"),
+              info(files_dir + "so2-dump-info.txt") {
+    }
+
+    std::string files_dir;
+    std::string metadata;
+    std::string dump;
+    std::string info;
+};
+
+void remove_file(const std::string &path) {
+    std::remove(path.c_str());
+}
+
+void cleanup_temporary_outputs(const OutputPaths &paths) {
+    remove_file(paths.metadata + ".tmp");
+    remove_file(paths.dump + ".tmp");
+    remove_file(paths.info + ".tmp");
+}
+
+void cleanup_all_outputs(const OutputPaths &paths) {
+    cleanup_temporary_outputs(paths);
+    remove_file(paths.metadata);
+    remove_file(paths.dump);
+    remove_file(paths.info);
+}
+
+bool write_atomic(const std::string &path, const uint8_t *data, size_t size) {
+    const std::string temporary_path = path + ".tmp";
+    remove_file(temporary_path);
+    std::ofstream output(temporary_path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(size));
+    output.flush();
+    output.close();
+    if (!output || std::rename(temporary_path.c_str(), path.c_str()) != 0) {
+        remove_file(temporary_path);
+        return false;
+    }
+    return true;
+}
+
+bool write_atomic(const std::string &path, const std::string &data) {
+    return write_atomic(path, reinterpret_cast<const uint8_t *>(data.data()), data.size());
+}
 
 uint16_t read_u16(const uint8_t *data, size_t offset) {
     uint16_t value;
@@ -271,51 +336,128 @@ bool rebuild(const uint8_t *libunity_base, std::vector<uint8_t> &output) {
 bool dump_protected_metadata(const void *libunity_base,
                              const char *libunity_path,
                              const char *game_data_dir) {
-    if (!libunity_base || !game_data_dir) {
+    if (!libunity_base || !libunity_path || !game_data_dir) {
         return false;
     }
+
+    const OutputPaths paths(game_data_dir);
+    cleanup_temporary_outputs(paths);
+    // info is the completion marker. Removing it prevents stale results from
+    // being mistaken for the dump currently being generated.
+    remove_file(paths.info);
+
+    std::string libunity_digest;
+    uint64_t libunity_size = 0;
+    if (!sha256_file(libunity_path, libunity_digest, libunity_size)) {
+        LOGE("Cannot fingerprint %s", libunity_path);
+        cleanup_all_outputs(paths);
+        return false;
+    }
+    if (libunity_size != kExpectedLibunitySize ||
+        libunity_digest != kExpectedLibunitySha256) {
+        LOGE("Unsupported libunity fingerprint: size=%llu sha256=%s",
+             static_cast<unsigned long long>(libunity_size), libunity_digest.c_str());
+        cleanup_all_outputs(paths);
+        return false;
+    }
+    LOGI("Verified Standoff 2 0.39.2 libunity fingerprint");
 
     std::vector<uint8_t> metadata;
     if (!rebuild(static_cast<const uint8_t *>(libunity_base), metadata)) {
         LOGW("libunity does not match supported Standoff 2 Unity 6000.3.13f1_patched layout");
+        cleanup_all_outputs(paths);
+        return false;
+    }
+    const std::string metadata_digest = sha256(metadata.data(), metadata.size());
+    if (metadata.size() != kExpectedOutputSize || metadata_digest != kExpectedMetadataSha256) {
+        LOGE("Rebuilt metadata fingerprint mismatch: size=%zu sha256=%s",
+             metadata.size(), metadata_digest.c_str());
+        cleanup_all_outputs(paths);
         return false;
     }
 
-    const std::string files_dir = std::string(game_data_dir) + "/files/";
-    const std::string metadata_path = files_dir + "global-metadata.dat";
-    std::ofstream metadata_stream(metadata_path, std::ios::binary | std::ios::trunc);
-    if (!metadata_stream) {
-        LOGE("Cannot open %s", metadata_path.c_str());
+    bool runtime_ready = false;
+    uint32_t runtime_checks = 0;
+    for (; runtime_checks < kRuntimeReadyAttempts; ++runtime_checks) {
+        if (validate_dump_runtime(libunity_base, metadata)) {
+            runtime_ready = true;
+            ++runtime_checks;
+            break;
+        }
+        if (runtime_checks == 0) {
+            LOGI("Unity runtime is still initializing; polling readiness");
+        }
+        usleep(kRuntimeReadyDelayUs);
+    }
+    if (!runtime_ready) {
+        LOGE("Unity runtime did not become ready within 30 seconds");
+        cleanup_all_outputs(paths);
         return false;
     }
-    metadata_stream.write(reinterpret_cast<const char *>(metadata.data()),
-                          static_cast<std::streamsize>(metadata.size()));
-    metadata_stream.close();
-    if (!metadata_stream) {
-        LOGE("Failed writing %s", metadata_path.c_str());
+    LOGI("Unity runtime ready after %u check(s)", runtime_checks);
+
+    if (!write_atomic(paths.metadata, metadata.data(), metadata.size())) {
+        LOGE("Failed atomically writing %s", paths.metadata.c_str());
+        cleanup_all_outputs(paths);
         return false;
     }
 
-    const std::string dump_path = files_dir + "dump.cs";
-    if (!generate_dump_cs(libunity_base, metadata, game_data_dir)) {
-        LOGE("Failed generating %s", dump_path.c_str());
+    DumpStats stats{};
+    if (!generate_dump_cs(libunity_base, metadata, game_data_dir, stats)) {
+        LOGE("Failed generating %s", paths.dump.c_str());
+        cleanup_all_outputs(paths);
         return false;
     }
 
-    const std::string info_path = files_dir + "so2-dump-info.txt";
-    std::ofstream info_stream(info_path, std::ios::trunc);
-    if (info_stream) {
-        info_stream << "package=com.axlebolt.standoff2\n"
-                    << "unity=6000.3.13f1_patched\n"
-                    << "metadata_version=39\n"
-                    << "metadata=" << metadata_path << "\n"
-                    << "dump_cs=" << dump_path << "\n"
-                    << "libunity=" << (libunity_path ? libunity_path : "libunity.so") << "\n"
-                    << "project=so2_dumper\n"
-                    << "author=kvuco\n";
+    std::string dump_digest;
+    uint64_t dump_size = 0;
+    if (!sha256_file(paths.dump, dump_digest, dump_size)) {
+        LOGE("Failed hashing %s", paths.dump.c_str());
+        cleanup_all_outputs(paths);
+        return false;
     }
 
-    LOGI("so2_dumper rebuilt metadata: %s (%zu bytes)", metadata_path.c_str(), metadata.size());
+    std::ostringstream info;
+    info << "project=so2_dumper\n"
+         << "module_version=v1.2.0\n"
+         << "author=kvuco\n"
+         << "package=com.axlebolt.standoff2\n"
+         << "game_version_name=0.39.2\n"
+         << "game_version_code=203897\n"
+         << "abi=arm64-v8a\n"
+         << "unity=6000.3.13f1_patched\n"
+         << "metadata_version=39\n"
+         << "fingerprint=libunity-sha256:" << libunity_digest << "\n"
+         << "address_mode=elf-relative\n"
+         << "runtime_base=0x" << std::hex << std::uppercase
+         << reinterpret_cast<uintptr_t>(libunity_base) << std::dec << std::nouppercase << "\n"
+         << "runtime_readiness_checks=" << runtime_checks << "\n"
+         << "libunity=" << libunity_path << "\n"
+         << "libunity_size=" << libunity_size << "\n"
+         << "libunity_sha256=" << libunity_digest << "\n"
+         << "metadata=" << paths.metadata << "\n"
+         << "metadata_size=" << metadata.size() << "\n"
+         << "metadata_sha256=" << metadata_digest << "\n"
+         << "dump_cs=" << paths.dump << "\n"
+         << "dump_cs_size=" << dump_size << "\n"
+         << "dump_cs_sha256=" << dump_digest << "\n"
+         << "types=" << stats.types << "\n"
+         << "methods=" << stats.methods << "\n"
+         << "fields=" << stats.fields << "\n"
+         << "properties=" << stats.properties << "\n"
+         << "events=" << stats.events << "\n"
+         << "field_defaults=" << stats.field_defaults << "\n"
+         << "parameter_defaults=" << stats.parameter_defaults << "\n"
+         << "generic_constraints=" << stats.generic_constraints << "\n"
+         << "complete=true\n";
+    if (!write_atomic(paths.info, info.str())) {
+        LOGE("Failed atomically writing %s", paths.info.c_str());
+        cleanup_all_outputs(paths);
+        return false;
+    }
+
+    LOGI("so2_dumper wrote verified outputs: metadata=%zu bytes dump.cs=%llu bytes",
+         metadata.size(), static_cast<unsigned long long>(dump_size));
     return true;
 }
 

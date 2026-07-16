@@ -5,12 +5,16 @@
 #include "log.h"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <streambuf>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,6 +32,12 @@ constexpr uintptr_t kRuntimeImageSpan = 0x0C000000;
 constexpr uint32_t kExpectedTypeCount = 94631;
 constexpr uint32_t kExpectedTypeDefinitionCount = 32644;
 constexpr uint32_t kExpectedMethodCount = 194219;
+constexpr uint32_t kExpectedFieldCount = 119744;
+constexpr uint32_t kExpectedPropertyCount = 40662;
+constexpr uint32_t kExpectedEventCount = 653;
+constexpr uint32_t kExpectedFieldDefaultCount = 29489;
+constexpr uint32_t kExpectedParameterDefaultCount = 4510;
+constexpr uint32_t kExpectedGenericConstraintCount = 2447;
 constexpr uint32_t kExpectedFieldOffsetCount = 32644;
 constexpr uint32_t kExpectedCodeGenModuleCount = 338;
 
@@ -104,6 +114,10 @@ public:
         return sections_[section].count;
     }
 
+    uint32_t size(MetadataSection section) const {
+        return sections_[section].size;
+    }
+
     const uint8_t *record(MetadataSection section, int64_t index, size_t size) const {
         if (!valid_ || index < 0) {
             return nullptr;
@@ -114,6 +128,17 @@ public:
             return nullptr;
         }
         return data_.data() + entry.offset + value * size;
+    }
+
+    const uint8_t *data(MetadataSection section, uint32_t offset, size_t size) const {
+        if (!valid_) {
+            return nullptr;
+        }
+        const Section &entry = sections_[section];
+        if (offset > entry.size || size > entry.size - offset) {
+            return nullptr;
+        }
+        return data_.data() + entry.offset + offset;
     }
 
     std::string_view string(uint32_t index) const {
@@ -206,6 +231,30 @@ struct PropertyDefinition {
     uint32_t token;
 };
 
+struct EventDefinition {
+    uint32_t name_index;
+    int32_t type_index;
+    int32_t add;
+    int32_t remove;
+    int32_t raise;
+    uint32_t token;
+};
+
+struct DefaultValueDefinition {
+    int32_t owner_index;
+    int32_t type_index;
+    int32_t data_index;
+};
+
+struct GenericParameterDefinition {
+    int16_t owner_index;
+    uint32_t name_index;
+    int16_t constraints_start;
+    uint16_t constraints_count;
+    uint16_t index_in_owner;
+    uint16_t flags;
+};
+
 struct ImageDefinition {
     uint32_t name_index;
     uint32_t assembly_index;
@@ -227,13 +276,121 @@ struct ModuleInfo {
     uintptr_t method_pointers;
 };
 
-class DumpGenerator {
-public:
-    DumpGenerator(const void *libunity_base, const std::vector<uint8_t> &metadata)
-            : base_(reinterpret_cast<uintptr_t>(libunity_base)), metadata_(metadata) {
+class NullBuffer final : public std::streambuf {
+protected:
+    std::streamsize xsputn(const char *, std::streamsize count) override {
+        return count;
     }
 
-    bool generate(const std::string &path) {
+    int_type overflow(int_type value) override {
+        return traits_type::not_eof(value);
+    }
+};
+
+class BlobReader {
+public:
+    BlobReader(const uint8_t *data, size_t size) : current_(data), end_(data + size) {
+    }
+
+    template<typename T>
+    bool read(T &value) {
+        if (static_cast<size_t>(end_ - current_) < sizeof(T)) {
+            return false;
+        }
+        value = read_value<T>(current_);
+        current_ += sizeof(T);
+        return true;
+    }
+
+    bool read_compressed_uint32(uint32_t &value) {
+        uint8_t first = 0;
+        if (!read(first)) {
+            return false;
+        }
+        if ((first & 0x80U) == 0) {
+            value = first;
+            return true;
+        }
+        if ((first & 0xC0U) == 0x80U) {
+            uint8_t second = 0;
+            if (!read(second)) {
+                return false;
+            }
+            value = (static_cast<uint32_t>(first & 0x3FU) << 8U) | second;
+            return true;
+        }
+        if ((first & 0xE0U) == 0xC0U) {
+            uint8_t bytes[3]{};
+            if (!read(bytes[0]) || !read(bytes[1]) || !read(bytes[2])) {
+                return false;
+            }
+            value = (static_cast<uint32_t>(first & 0x1FU) << 24U) |
+                    (static_cast<uint32_t>(bytes[0]) << 16U) |
+                    (static_cast<uint32_t>(bytes[1]) << 8U) | bytes[2];
+            return true;
+        }
+        if (first == 0xF0U) {
+            return read(value);
+        }
+        if (first == 0xFEU) {
+            value = std::numeric_limits<uint32_t>::max() - 1;
+            return true;
+        }
+        if (first == 0xFFU) {
+            value = std::numeric_limits<uint32_t>::max();
+            return true;
+        }
+        return false;
+    }
+
+    bool read_compressed_int32(int32_t &value) {
+        uint32_t encoded = 0;
+        if (!read_compressed_uint32(encoded)) {
+            return false;
+        }
+        if (encoded == std::numeric_limits<uint32_t>::max()) {
+            value = std::numeric_limits<int32_t>::min();
+            return true;
+        }
+        const bool negative = (encoded & 1U) != 0;
+        encoded >>= 1U;
+        value = negative ? -static_cast<int32_t>(encoded + 1U)
+                         : static_cast<int32_t>(encoded);
+        return true;
+    }
+
+    bool read_bytes(size_t size, const uint8_t *&value) {
+        if (static_cast<size_t>(end_ - current_) < size) {
+            return false;
+        }
+        value = current_;
+        current_ += size;
+        return true;
+    }
+
+private:
+    const uint8_t *current_;
+    const uint8_t *end_;
+};
+
+class DumpGenerator {
+public:
+    DumpGenerator(const void *libunity_base, const std::vector<uint8_t> &metadata, bool quiet)
+            : base_(reinterpret_cast<uintptr_t>(libunity_base)),
+              metadata_(metadata),
+              quiet_(quiet) {
+    }
+
+    bool validate() {
+        if (!initialize()) {
+            return false;
+        }
+        NullBuffer buffer;
+        std::ostream output(&buffer);
+        return write_contents(output) && output && counts_valid();
+    }
+
+    bool generate(const std::string &path, DumpStats &stats) {
         if (!initialize()) {
             return false;
         }
@@ -249,53 +406,10 @@ public:
         output.rdbuf()->pubsetbuf(stream_buffer.data(),
                                  static_cast<std::streamsize>(stream_buffer.size()));
 
-        for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
-            ImageDefinition image{};
-            if (!read_image(image_index, image)) {
-                failed_ = true;
-                break;
-            }
-            output << "// Image " << image_index << ": " << metadata_.string(image.name_index) << "\n";
-        }
-
-        for (uint32_t image_index = 0;
-             !failed_ && image_index < metadata_.count(kImages);
-             ++image_index) {
-            ImageDefinition image{};
-            if (!read_image(image_index, image)) {
-                failed_ = true;
-                break;
-            }
-            const std::string image_name(metadata_.string(image.name_index));
-            const auto module = modules_.find(image_name);
-            if (module == modules_.end()) {
-                LOGE("Codegen module not found: %s", image_name.c_str());
-                failed_ = true;
-                break;
-            }
-
-            for (uint32_t local_type = 0; local_type < image.type_count; ++local_type) {
-                const int64_t type_index = static_cast<int64_t>(image.type_start) + local_type;
-                if (!write_type(output, image_name, type_index, module->second)) {
-                    TypeDefinition definition{};
-                    const std::string_view type_name =
-                            read_type_definition(type_index, definition)
-                            ? metadata_.string(definition.name_index)
-                            : std::string_view("<unreadable>");
-                    LOGE("Type generation failed: image=%s index=%lld name=%.*s "
-                         "after %u types and %u methods",
-                         image_name.c_str(), static_cast<long long>(type_index),
-                         static_cast<int>(type_name.size()), type_name.data(),
-                         written_types_, written_methods_);
-                    failed_ = true;
-                    break;
-                }
-            }
-        }
-
+        const bool generated = write_contents(output);
         output.flush();
         output.close();
-        if (failed_ || !output) {
+        if (!generated || !output || !counts_valid()) {
             std::remove(temporary_path.c_str());
             LOGE("Failed while generating %s after %u types and %u methods (stream=%s)",
                  path.c_str(), written_types_, written_methods_, output ? "ok" : "failed");
@@ -307,9 +421,10 @@ public:
             return false;
         }
 
-        LOGI("Generated dump.cs: %u types, %u methods", written_types_, written_methods_);
-        return written_types_ == kExpectedTypeDefinitionCount &&
-               written_methods_ == kExpectedMethodCount;
+        stats = stats_;
+        LOGI("Generated dump.cs: %u types, %u methods, %u fields, %u properties, %u events",
+             stats.types, stats.methods, stats.fields, stats.properties, stats.events);
+        return true;
     }
 
 private:
@@ -345,6 +460,80 @@ private:
     static constexpr uint16_t kFieldLiteral = 0x0040;
     static constexpr uint16_t kParamIn = 0x0001;
     static constexpr uint16_t kParamOut = 0x0002;
+    static constexpr uint16_t kGenericReferenceType = 0x0004;
+    static constexpr uint16_t kGenericValueType = 0x0008;
+    static constexpr uint16_t kGenericDefaultConstructor = 0x0010;
+
+    bool write_contents(std::ostream &output) {
+        output << "// so2_dumper v1.2.0\n"
+               << "// Address mode: ELF-relative (ASLR-independent)\n\n";
+
+        for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
+            ImageDefinition image{};
+            if (!read_image(image_index, image)) {
+                failed_ = true;
+                break;
+            }
+            output << "// Image " << image_index << ": "
+                   << metadata_.string(image.name_index) << "\n";
+        }
+
+        for (uint32_t image_index = 0;
+             !failed_ && image_index < metadata_.count(kImages);
+             ++image_index) {
+            ImageDefinition image{};
+            if (!read_image(image_index, image)) {
+                failed_ = true;
+                break;
+            }
+            const std::string image_name(metadata_.string(image.name_index));
+            const auto module = modules_.find(image_name);
+            if (module == modules_.end()) {
+                if (!quiet_) {
+                    LOGE("Codegen module not found: %s", image_name.c_str());
+                }
+                failed_ = true;
+                break;
+            }
+
+            for (uint32_t local_type = 0; local_type < image.type_count; ++local_type) {
+                const int64_t type_index = static_cast<int64_t>(image.type_start) + local_type;
+                if (!write_type(output, image_name, type_index, module->second)) {
+                    if (!quiet_) {
+                        TypeDefinition definition{};
+                        const std::string_view name = read_type_definition(type_index, definition)
+                                                      ? metadata_.string(definition.name_index)
+                                                      : std::string_view("<unreadable>");
+                        LOGE("Type generation failed: image=%s index=%lld name=%.*s "
+                             "after %u types and %u methods",
+                             image_name.c_str(), static_cast<long long>(type_index),
+                             static_cast<int>(name.size()), name.data(),
+                             written_types_, written_methods_);
+                    }
+                    failed_ = true;
+                    break;
+                }
+            }
+        }
+
+        stats_ = {
+                written_types_, written_methods_, written_fields_, written_properties_,
+                written_events_, written_field_defaults_, written_parameter_defaults_,
+                written_generic_constraints_,
+        };
+        return !failed_ && output.good();
+    }
+
+    bool counts_valid() const {
+        return written_types_ == kExpectedTypeDefinitionCount &&
+               written_methods_ == kExpectedMethodCount &&
+               written_fields_ == kExpectedFieldCount &&
+               written_properties_ == kExpectedPropertyCount &&
+               written_events_ == kExpectedEventCount &&
+               written_field_defaults_ == kExpectedFieldDefaultCount &&
+               written_parameter_defaults_ == kExpectedParameterDefaultCount &&
+               written_generic_constraints_ == kExpectedGenericConstraintCount;
+    }
 
     bool address_valid(uintptr_t address, size_t size) const {
         return address >= base_ && size <= kRuntimeImageSpan &&
@@ -355,8 +544,13 @@ private:
         if (sizeof(void *) != sizeof(uint64_t) || !base_ || !metadata_.valid() ||
             metadata_.count(kTypeDefinitions) != kExpectedTypeDefinitionCount ||
             metadata_.count(kMethods) != kExpectedMethodCount ||
+            metadata_.count(kFields) != kExpectedFieldCount ||
+            metadata_.count(kProperties) != kExpectedPropertyCount ||
+            metadata_.count(kEvents) != kExpectedEventCount ||
             metadata_.count(kImages) != kExpectedCodeGenModuleCount) {
-            LOGE("Unexpected metadata/runtime layout for dump.cs");
+            if (!quiet_) {
+                LOGE("Unexpected metadata/runtime layout for dump.cs");
+            }
             return false;
         }
 
@@ -387,8 +581,10 @@ private:
             !address_valid(type_pointers_, static_cast<size_t>(type_count_) * sizeof(uint64_t)) ||
             !address_valid(field_offsets_, static_cast<size_t>(field_offset_count_) * sizeof(uint64_t)) ||
             !address_valid(module_pointers, static_cast<size_t>(module_count) * sizeof(uint64_t))) {
-            LOGE("Registration validation failed: types=%u fields=%u modules=%u",
-                 type_count_, field_offset_count_, module_count);
+            if (!quiet_) {
+                LOGE("Registration validation failed: types=%u fields=%u modules=%u",
+                     type_count_, field_offset_count_, module_count);
+            }
             return false;
         }
 
@@ -401,8 +597,10 @@ private:
             const uintptr_t pointer = read_value<uint64_t>(
                     reinterpret_cast<const void *>(type_pointers_ + index * sizeof(uint64_t)));
             if (!address_valid(pointer, 24)) {
-                LOGE("Invalid runtime type pointer %u: %p", index,
-                     reinterpret_cast<const void *>(pointer));
+                if (!quiet_) {
+                    LOGE("Invalid runtime type pointer %u: %p", index,
+                         reinterpret_cast<const void *>(pointer));
+                }
                 return false;
             }
             type_index_by_pointer_.emplace(pointer, index);
@@ -437,8 +635,32 @@ private:
         }
 
         if (modules_.size() != module_count || total_method_pointers != kExpectedMethodCount) {
-            LOGE("Codegen validation failed: modules=%zu pointers=%llu",
-                 modules_.size(), static_cast<unsigned long long>(total_method_pointers));
+            if (!quiet_) {
+                LOGE("Codegen validation failed: modules=%zu pointers=%llu",
+                     modules_.size(), static_cast<unsigned long long>(total_method_pointers));
+            }
+            return false;
+        }
+
+        field_defaults_.reserve(metadata_.count(kFieldDefaultValues) * 2);
+        for (uint32_t index = 0; index < metadata_.count(kFieldDefaultValues); ++index) {
+            DefaultValueDefinition value{};
+            if (!read_default_value(kFieldDefaultValues, index, value) || value.owner_index < 0) {
+                return false;
+            }
+            field_defaults_.emplace(value.owner_index, value);
+        }
+
+        parameter_defaults_.reserve(metadata_.count(kParameterDefaultValues) * 2);
+        for (uint32_t index = 0; index < metadata_.count(kParameterDefaultValues); ++index) {
+            DefaultValueDefinition value{};
+            if (!read_default_value(kParameterDefaultValues, index, value) || value.owner_index < 0) {
+                return false;
+            }
+            parameter_defaults_.emplace(value.owner_index, value);
+        }
+        if (field_defaults_.size() != metadata_.count(kFieldDefaultValues) ||
+            parameter_defaults_.size() != metadata_.count(kParameterDefaultValues)) {
             return false;
         }
         return true;
@@ -540,6 +762,52 @@ private:
         return true;
     }
 
+    bool read_event(int64_t index, EventDefinition &result) const {
+        const uint8_t *data = metadata_.record(kEvents, index, 24);
+        if (!data) {
+            return false;
+        }
+        result = {
+                read_value<uint32_t>(data),
+                read_value<int32_t>(data + 4),
+                read_value<int32_t>(data + 8),
+                read_value<int32_t>(data + 12),
+                read_value<int32_t>(data + 16),
+                read_value<uint32_t>(data + 20),
+        };
+        return true;
+    }
+
+    bool read_default_value(MetadataSection section, int64_t index,
+                            DefaultValueDefinition &result) const {
+        const uint8_t *data = metadata_.record(section, index, 12);
+        if (!data) {
+            return false;
+        }
+        result = {
+                read_value<int32_t>(data),
+                read_value<int32_t>(data + 4),
+                read_value<int32_t>(data + 8),
+        };
+        return true;
+    }
+
+    bool read_generic_parameter(int64_t index, GenericParameterDefinition &result) const {
+        const uint8_t *data = metadata_.record(kGenericParameters, index, 14);
+        if (!data) {
+            return false;
+        }
+        result = {
+                read_value<int16_t>(data),
+                read_value<uint32_t>(data + 2),
+                read_value<int16_t>(data + 6),
+                read_value<uint16_t>(data + 8),
+                read_value<uint16_t>(data + 10),
+                read_value<uint16_t>(data + 12),
+        };
+        return true;
+    }
+
     bool read_image(int64_t index, ImageDefinition &result) const {
         const uint8_t *data = metadata_.record(kImages, index, 36);
         if (!data) {
@@ -596,18 +864,76 @@ private:
         }
         std::string result = "<";
         for (int32_t index = 0; index < count; ++index) {
-            const uint8_t *parameter = metadata_.record(kGenericParameters, start + index, 14);
-            if (!parameter) {
+            GenericParameterDefinition parameter{};
+            if (!read_generic_parameter(start + index, parameter)) {
                 failed_ = true;
                 return "<invalid-generic>";
             }
             if (index) {
                 result += ", ";
             }
-            result += metadata_.string(read_value<uint32_t>(parameter + 2));
+            result += metadata_.string(parameter.name_index);
         }
         result += ">";
         return result;
+    }
+
+    bool write_generic_constraints(std::ostream &output, int16_t container_index,
+                                   std::string_view prefix) {
+        if (container_index < 0) {
+            return true;
+        }
+        const uint8_t *container = metadata_.record(kGenericContainers, container_index, 16);
+        if (!container) {
+            return false;
+        }
+        const int32_t count = read_value<int32_t>(container + 4);
+        const int32_t start = read_value<int32_t>(container + 12);
+        if (count < 0 || count > 64) {
+            return false;
+        }
+
+        for (int32_t local = 0; local < count; ++local) {
+            GenericParameterDefinition parameter{};
+            if (!read_generic_parameter(start + local, parameter)) {
+                return false;
+            }
+            std::vector<std::string> constraints;
+            const bool value_type = (parameter.flags & kGenericValueType) != 0;
+            if ((parameter.flags & kGenericReferenceType) != 0) {
+                constraints.emplace_back("class");
+            } else if (value_type) {
+                constraints.emplace_back("struct");
+            }
+
+            for (uint32_t index = 0; index < parameter.constraints_count; ++index) {
+                const uint8_t *constraint = metadata_.record(
+                        kGenericParameterConstraints,
+                        static_cast<int64_t>(parameter.constraints_start) + index, 4);
+                if (!constraint) {
+                    return false;
+                }
+                const int32_t runtime_index = read_value<int32_t>(constraint);
+                if (runtime_index < 0 || static_cast<uint32_t>(runtime_index) >= type_count_) {
+                    return false;
+                }
+                constraints.push_back(type_name(static_cast<uint32_t>(runtime_index)));
+            }
+            if (!value_type && (parameter.flags & kGenericDefaultConstructor) != 0) {
+                constraints.emplace_back("new()");
+            }
+            if (constraints.empty()) {
+                continue;
+            }
+
+            output << prefix << "where " << metadata_.string(parameter.name_index) << " : "
+                   << constraints.front();
+            for (size_t index = 1; index < constraints.size(); ++index) {
+                output << ", " << constraints[index];
+            }
+            written_generic_constraints_ += static_cast<uint32_t>(constraints.size());
+        }
+        return !failed_;
     }
 
     std::string type_name(uint32_t index, bool nested = false, uint32_t depth = 0) {
@@ -792,6 +1118,220 @@ private:
         return result;
     }
 
+    static std::string escape_string(const uint8_t *data, size_t size) {
+        std::ostringstream output;
+        output << '"';
+        for (size_t index = 0; index < size; ++index) {
+            const uint8_t value = data[index];
+            switch (value) {
+                case '\\': output << "\\\\"; break;
+                case '"': output << "\\\""; break;
+                case '\0': output << "\\0"; break;
+                case '\a': output << "\\a"; break;
+                case '\b': output << "\\b"; break;
+                case '\t': output << "\\t"; break;
+                case '\n': output << "\\n"; break;
+                case '\v': output << "\\v"; break;
+                case '\f': output << "\\f"; break;
+                case '\r': output << "\\r"; break;
+                default:
+                    if (value < 0x20U || value == 0x7FU) {
+                        output << "\\u00" << std::hex << std::uppercase
+                               << std::setw(2) << std::setfill('0')
+                               << static_cast<uint32_t>(value)
+                               << std::dec << std::nouppercase << std::setfill(' ');
+                    } else {
+                        output << static_cast<char>(value);
+                    }
+                    break;
+            }
+        }
+        output << '"';
+        return output.str();
+    }
+
+    template<typename T>
+    static std::string floating_point_value(T value, const char *type_name, const char *suffix) {
+        if (std::isnan(value)) {
+            return std::string(type_name) + ".NaN";
+        }
+        if (std::isinf(value)) {
+            return std::string(type_name) +
+                   (value < 0 ? ".NegativeInfinity" : ".PositiveInfinity");
+        }
+        std::ostringstream output;
+        output << std::setprecision(std::numeric_limits<T>::max_digits10) << value << suffix;
+        return output.str();
+    }
+
+    bool enum_underlying_type(const RuntimeType &type, RuntimeType &underlying) {
+        const uintptr_t start = base_ + kProtectedMetadataOffset + kProtectedTypeDefinitionsOffset;
+        if (type.data < start || (type.data - start) % 82 != 0) {
+            return false;
+        }
+        TypeDefinition definition{};
+        const uint64_t index = (type.data - start) / 82;
+        if (index >= kExpectedTypeDefinitionCount ||
+            !read_type_definition(static_cast<int64_t>(index), definition) ||
+            !definition.is_enum()) {
+            return false;
+        }
+        for (uint32_t local = 0; local < definition.field_count; ++local) {
+            FieldDefinition field{};
+            if (!read_field(static_cast<int64_t>(definition.field_start) + local, field)) {
+                return false;
+            }
+            if (metadata_.string(field.name_index) == "value__" && field.type_index >= 0 &&
+                static_cast<uint32_t>(field.type_index) < type_count_) {
+                underlying = runtime_type(static_cast<uint32_t>(field.type_index));
+                return !failed_;
+            }
+        }
+        return false;
+    }
+
+    bool format_default_value(const DefaultValueDefinition &definition, std::string &result) {
+        if (definition.data_index == -1) {
+            result = "null";
+            return true;
+        }
+        if (definition.data_index < 0 || definition.type_index < 0 ||
+            static_cast<uint32_t>(definition.type_index) >= type_count_) {
+            return false;
+        }
+        const uint32_t data_index = static_cast<uint32_t>(definition.data_index);
+        const uint32_t data_size = metadata_.size(kDefaultValueData);
+        const uint8_t *data = metadata_.data(kDefaultValueData, data_index, 0);
+        if (!data || data_index > data_size) {
+            return false;
+        }
+        BlobReader reader(data, data_size - data_index);
+        RuntimeType type = runtime_type(static_cast<uint32_t>(definition.type_index));
+        if (type.kind == 0x11 || type.kind == 0x12) {
+            RuntimeType underlying{};
+            if (!enum_underlying_type(type, underlying)) {
+                return false;
+            }
+            type = underlying;
+        }
+
+        switch (type.kind) {
+            case 0x02: {
+                uint8_t value = 0;
+                if (!reader.read(value)) return false;
+                result = value ? "true" : "false";
+                return true;
+            }
+            case 0x03: {
+                uint16_t value = 0;
+                if (!reader.read(value)) return false;
+                std::ostringstream output;
+                output << "'\\u" << std::hex << std::uppercase << std::setw(4)
+                       << std::setfill('0') << value << "'";
+                result = output.str();
+                return true;
+            }
+            case 0x04: {
+                int8_t value = 0;
+                if (!reader.read(value)) return false;
+                result = std::to_string(static_cast<int32_t>(value));
+                return true;
+            }
+            case 0x05: {
+                uint8_t value = 0;
+                if (!reader.read(value)) return false;
+                result = std::to_string(static_cast<uint32_t>(value));
+                return true;
+            }
+            case 0x06: {
+                int16_t value = 0;
+                if (!reader.read(value)) return false;
+                result = std::to_string(value);
+                return true;
+            }
+            case 0x07: {
+                uint16_t value = 0;
+                if (!reader.read(value)) return false;
+                result = std::to_string(value);
+                return true;
+            }
+            case 0x08: {
+                int32_t value = 0;
+                if (!reader.read_compressed_int32(value)) return false;
+                result = std::to_string(value);
+                return true;
+            }
+            case 0x09: {
+                uint32_t value = 0;
+                if (!reader.read_compressed_uint32(value)) return false;
+                result = std::to_string(value) + "U";
+                return true;
+            }
+            case 0x0A: {
+                int64_t value = 0;
+                if (!reader.read(value)) return false;
+                result = std::to_string(value) + "L";
+                return true;
+            }
+            case 0x0B: {
+                uint64_t value = 0;
+                if (!reader.read(value)) return false;
+                result = std::to_string(value) + "UL";
+                return true;
+            }
+            case 0x0C: {
+                float value = 0;
+                if (!reader.read(value)) return false;
+                result = floating_point_value(value, "float", "f");
+                return true;
+            }
+            case 0x0D: {
+                double value = 0;
+                if (!reader.read(value)) return false;
+                result = floating_point_value(value, "double", "");
+                return true;
+            }
+            case 0x0E: {
+                int32_t length = 0;
+                if (!reader.read_compressed_int32(length)) return false;
+                if (length == -1) {
+                    result = "null";
+                    return true;
+                }
+                if (length < 0) return false;
+                const uint8_t *value = nullptr;
+                if (!reader.read_bytes(static_cast<size_t>(length), value)) return false;
+                result = escape_string(value, static_cast<size_t>(length));
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    bool write_default_value(std::ostream &output,
+                             const std::unordered_map<int32_t, DefaultValueDefinition> &values,
+                             int32_t owner_index, bool field) {
+        const auto found = values.find(owner_index);
+        if (found == values.end()) {
+            return true;
+        }
+        if (field) {
+            ++written_field_defaults_;
+        } else {
+            ++written_parameter_defaults_;
+        }
+        std::string value;
+        if (!format_default_value(found->second, value)) {
+            output << " /* default metadata offset 0x" << std::hex << std::uppercase
+                   << static_cast<uint32_t>(found->second.data_index)
+                   << std::dec << std::nouppercase << " */";
+            return !failed_;
+        }
+        output << " = " << value;
+        return !failed_;
+    }
+
     static void write_member_access(std::ostream &output, uint16_t flags) {
         switch (flags & kMemberAccessMask) {
             case kPrivate: output << "private "; break;
@@ -904,16 +1444,19 @@ private:
         }
         output << "\n\t// Fields\n";
         for (uint32_t local = 0; local < definition.field_count; ++local) {
+            const int32_t field_index = definition.field_start + static_cast<int32_t>(local);
             FieldDefinition field{};
-            if (!read_field(static_cast<int64_t>(definition.field_start) + local, field) ||
+            if (!read_field(field_index, field) ||
                 field.type_index < 0 || static_cast<uint32_t>(field.type_index) >= type_count_) {
                 return false;
             }
             const RuntimeType runtime = runtime_type(static_cast<uint32_t>(field.type_index));
-            output << '\t';
+            output << "\t// Token: 0x" << std::hex << std::uppercase << field.token
+                   << std::dec << std::nouppercase << "\n\t";
             write_member_access(output, runtime.attrs);
             const bool is_static = (runtime.attrs & kStatic) != 0;
-            if ((runtime.attrs & kFieldLiteral) != 0) {
+            const bool is_literal = (runtime.attrs & kFieldLiteral) != 0;
+            if (is_literal) {
                 output << "const ";
             } else {
                 if (is_static) {
@@ -924,11 +1467,19 @@ private:
                 }
             }
             output << type_name(static_cast<uint32_t>(field.type_index)) << ' '
-                   << metadata_.string(field.name_index) << "; // 0x"
-                   << std::hex << std::uppercase
-                   << static_cast<uint32_t>(field_offset(type_index, local,
-                                                         definition.is_value_type(), is_static))
-                   << std::dec << std::nouppercase << "\n";
+                   << metadata_.string(field.name_index);
+            if (!write_default_value(output, field_defaults_, field_index, true)) {
+                return false;
+            }
+            if (is_literal) {
+                output << ";\n";
+            } else {
+                output << "; // 0x" << std::hex << std::uppercase
+                       << static_cast<uint32_t>(field_offset(type_index, local,
+                                                             definition.is_value_type(), is_static))
+                       << std::dec << std::nouppercase << "\n";
+            }
+            ++written_fields_;
         }
         return !failed_;
     }
@@ -966,7 +1517,8 @@ private:
             if (property_type < 0 || static_cast<uint32_t>(property_type) >= type_count_) {
                 return false;
             }
-            output << '\t';
+            output << "\t// Token: 0x" << std::hex << std::uppercase << property.token
+                   << std::dec << std::nouppercase << "\n\t";
             write_method_modifiers(output, accessor.flags);
             output << type_name(static_cast<uint32_t>(property_type)) << ' '
                    << metadata_.string(property.name_index) << " { ";
@@ -977,6 +1529,44 @@ private:
                 output << "set; ";
             }
             output << "}\n";
+            ++written_properties_;
+        }
+        return !failed_;
+    }
+
+    bool write_events(std::ostream &output, const TypeDefinition &definition) {
+        if (!definition.event_count) {
+            return true;
+        }
+        output << "\n\t// Events\n";
+        for (uint32_t local = 0; local < definition.event_count; ++local) {
+            EventDefinition event{};
+            if (!read_event(static_cast<int64_t>(definition.event_start) + local, event) ||
+                event.type_index < 0 || static_cast<uint32_t>(event.type_index) >= type_count_) {
+                return false;
+            }
+
+            MethodDefinition accessor{};
+            bool has_accessor = false;
+            for (const int32_t relative : {event.add, event.remove, event.raise}) {
+                if (relative >= 0) {
+                    if (!read_method(static_cast<int64_t>(definition.method_start) + relative,
+                                     accessor)) {
+                        return false;
+                    }
+                    has_accessor = true;
+                    break;
+                }
+            }
+
+            output << "\t// Token: 0x" << std::hex << std::uppercase << event.token
+                   << std::dec << std::nouppercase << "\n\t";
+            if (has_accessor) {
+                write_method_modifiers(output, accessor.flags);
+            }
+            output << "event " << type_name(static_cast<uint32_t>(event.type_index)) << ' '
+                   << metadata_.string(event.name_index) << ";\n";
+            ++written_events_;
         }
         return !failed_;
     }
@@ -994,13 +1584,19 @@ private:
                 return false;
             }
             const uintptr_t pointer = method_pointer(module, method);
-            output << "\n\t// RVA: ";
+            output << "\n\t// ";
             if (pointer) {
-                output << "0x" << std::hex << std::uppercase << (pointer - base_)
-                       << " VA: 0x" << pointer << std::dec << std::nouppercase;
+                const uintptr_t relative = pointer - base_;
+                output << "RVA: 0x" << std::hex << std::uppercase << relative
+                       << " Offset: 0x" << relative << " VA: 0x" << relative;
             } else {
-                output << "0x VA: 0x0";
+                output << "RVA: -1 Offset: -1 VA: -1";
             }
+            output << " Token: 0x" << std::hex << std::uppercase << method.token;
+            if (method.slot != std::numeric_limits<uint16_t>::max()) {
+                output << " Slot: " << std::dec << method.slot;
+            }
+            output << std::dec << std::nouppercase;
             output << "\n\t";
             write_method_modifiers(output, method.flags);
             const RuntimeType return_type = runtime_type(static_cast<uint32_t>(method.return_type));
@@ -1047,10 +1643,21 @@ private:
                         output << "[Out] ";
                     }
                 }
+                const int32_t global_parameter_index =
+                        method.parameter_start + static_cast<int32_t>(parameter_index);
                 output << type_name(static_cast<uint32_t>(parameter.type_index)) << ' '
                        << metadata_.string(parameter.name_index);
+                if (!write_default_value(output, parameter_defaults_, global_parameter_index, false)) {
+                    return false;
+                }
             }
-            output << ") { }\n";
+            output << ')';
+            if (!write_generic_constraints(output, method.generic_container_index, " ")) {
+                return false;
+            }
+            const bool declaration_only =
+                    (method.flags & (kAbstract | kPInvokeImpl)) != 0;
+            output << (declaration_only ? ";\n" : " { }\n");
             ++written_methods_;
         }
         return !failed_;
@@ -1065,7 +1672,9 @@ private:
         }
 
         output << "\n// Dll : " << image_name
-               << "\n// Namespace: " << metadata_.string(definition.namespace_index) << "\n";
+               << "\n// Namespace: " << metadata_.string(definition.namespace_index)
+               << "\n// Token: 0x" << std::hex << std::uppercase << definition.token
+               << " TypeDefIndex: " << std::dec << type_index << std::nouppercase << "\n";
         write_type_modifiers(output, definition);
         output << type_name(static_cast<uint32_t>(definition.byval_type_index));
 
@@ -1094,9 +1703,13 @@ private:
                 output << ", " << extends[index];
             }
         }
+        if (!write_generic_constraints(output, definition.generic_container_index, "\n")) {
+            return false;
+        }
         output << "\n{";
         if (!write_fields(output, static_cast<uint32_t>(type_index), definition) ||
             !write_properties(output, definition) ||
+            !write_events(output, definition) ||
             !write_methods(output, definition, module)) {
             return false;
         }
@@ -1107,33 +1720,53 @@ private:
 
     uintptr_t base_;
     MetadataView metadata_;
+    bool quiet_;
     uint32_t type_count_ = 0;
     uintptr_t type_pointers_ = 0;
     uint32_t field_offset_count_ = 0;
     uintptr_t field_offsets_ = 0;
     std::unordered_map<uintptr_t, uint32_t> type_index_by_pointer_;
     std::unordered_map<std::string, ModuleInfo> modules_;
+    std::unordered_map<int32_t, DefaultValueDefinition> field_defaults_;
+    std::unordered_map<int32_t, DefaultValueDefinition> parameter_defaults_;
     std::vector<std::string> type_names_;
     std::vector<std::string> nested_type_names_;
     std::vector<uint8_t> type_name_states_;
     std::vector<uint8_t> nested_type_name_states_;
     bool failed_ = false;
+    DumpStats stats_{};
     uint32_t written_types_ = 0;
     uint32_t written_methods_ = 0;
+    uint32_t written_fields_ = 0;
+    uint32_t written_properties_ = 0;
+    uint32_t written_events_ = 0;
+    uint32_t written_field_defaults_ = 0;
+    uint32_t written_parameter_defaults_ = 0;
+    uint32_t written_generic_constraints_ = 0;
 };
 
 } // namespace
 
+bool validate_dump_runtime(const void *libunity_base,
+                           const std::vector<uint8_t> &metadata) {
+    if (!libunity_base) {
+        return false;
+    }
+    DumpGenerator generator(libunity_base, metadata, true);
+    return generator.validate();
+}
+
 bool generate_dump_cs(const void *libunity_base,
                       const std::vector<uint8_t> &metadata,
-                      const char *game_data_dir) {
+                      const char *game_data_dir,
+                      DumpStats &stats) {
     if (!libunity_base || !game_data_dir) {
         return false;
     }
     const std::string path = std::string(game_data_dir) + "/files/dump.cs";
     LOGI("Generating dump.cs without exported IL2CPP APIs");
-    DumpGenerator generator(libunity_base, metadata);
-    return generator.generate(path);
+    DumpGenerator generator(libunity_base, metadata, false);
+    return generator.generate(path, stats);
 }
 
 } // namespace standoff2

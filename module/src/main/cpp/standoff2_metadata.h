@@ -7,8 +7,8 @@
 
 namespace standoff2 {
 
-// Returns true only when the exact supported libunity build is detected and a
-// standard Unity v39 global-metadata.dat file was written successfully.
+// Returns true only when the exact supported libunity build is detected and
+// all verified outputs are published atomically.
 bool dump_protected_metadata(const void *libunity_base,
                              const char *libunity_path,
                              const char *game_data_dir);

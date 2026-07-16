@@ -5,8 +5,8 @@
 #ifndef SO2_DUMPER_HACK_H
 #define SO2_DUMPER_HACK_H
 
-#include <stddef.h>
+#include <string>
 
-void hack_prepare(const char *game_data_dir, void *data, size_t length);
+void hack_prepare(std::string game_data_dir);
 
 #endif // SO2_DUMPER_HACK_H

@@ -1,17 +1,12 @@
 // so2_dumper by kvuco.
 
+#include "hack.h"
+#include "log.h"
+#include "target.h"
+#include "zygisk.hpp"
+
 #include <cstring>
 #include <thread>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <cinttypes>
-#include "hack.h"
-#include "zygisk.hpp"
-#include "target.h"
-#include "log.h"
 
 using zygisk::Api;
 using zygisk::AppSpecializeArgs;
@@ -34,7 +29,7 @@ public:
 
     void postAppSpecialize(const AppSpecializeArgs *) override {
         if (enable_hack) {
-            std::thread hack_thread(hack_prepare, game_data_dir, data, length);
+            std::thread hack_thread(hack_prepare, game_data_dir);
             hack_thread.detach();
         }
     }
@@ -43,36 +38,13 @@ private:
     Api *api;
     JNIEnv *env;
     bool enable_hack = false;
-    char *game_data_dir = nullptr;
-    void *data = nullptr;
-    size_t length = 0;
+    std::string game_data_dir;
 
     void preSpecialize(const char *package_name, const char *app_data_dir) {
         if (strcmp(package_name, kTargetPackageName) == 0) {
             LOGI("detect game: %s", package_name);
             enable_hack = true;
-            game_data_dir = new char[strlen(app_data_dir) + 1];
-            strcpy(game_data_dir, app_data_dir);
-
-#if defined(__i386__)
-            auto path = "zygisk/armeabi-v7a.so";
-#endif
-#if defined(__x86_64__)
-            auto path = "zygisk/arm64-v8a.so";
-#endif
-#if defined(__i386__) || defined(__x86_64__)
-            int dirfd = api->getModuleDir();
-            int fd = openat(dirfd, path, O_RDONLY);
-            if (fd != -1) {
-                struct stat sb{};
-                fstat(fd, &sb);
-                length = sb.st_size;
-                data = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
-                close(fd);
-            } else {
-                LOGW("Unable to open arm file");
-            }
-#endif
+            game_data_dir = app_data_dir;
         } else {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }

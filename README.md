@@ -8,11 +8,11 @@
 bash ./gradlew :module:assembleRelease
 ```
 
-Готовый Zygisk модуль появится в `out/so2_dumper-v1.1.0-release.zip`.
+Готовый Zygisk модуль появится в `out/so2_dumper-v1.2.0-release.zip`.
 
 ## Использование
 
-1. Установите `so2_dumper-v1.1.0-release.zip`.
+1. Установите `so2_dumper-v1.2.0-release.zip`.
 2. Запустите Standoff 2.
 
 Модуль создаст следующие файлы:
