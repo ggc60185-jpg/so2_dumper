@@ -17,6 +17,7 @@ public:
     void onLoad(Api *api, JNIEnv *env) override {
         this->api = api;
         this->env = env;
+        if (env->GetJavaVM(&vm) != JNI_OK) vm = nullptr;
     }
 
     void preAppSpecialize(AppSpecializeArgs *args) override {
@@ -29,7 +30,7 @@ public:
 
     void postAppSpecialize(const AppSpecializeArgs *) override {
         if (enable_hack) {
-            std::thread hack_thread(hack_prepare, game_data_dir);
+            std::thread hack_thread(hack_prepare, game_data_dir, vm);
             hack_thread.detach();
         }
     }
@@ -37,6 +38,7 @@ public:
 private:
     Api *api;
     JNIEnv *env;
+    JavaVM *vm = nullptr;
     bool enable_hack = false;
     std::string game_data_dir;
 

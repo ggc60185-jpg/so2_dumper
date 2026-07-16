@@ -47,6 +47,17 @@ struct DumpResult {
     std::string ida_import_sha256;
     uint64_t ghidra_import_size = 0;
     std::string ghidra_import_sha256;
+    uint32_t ai_context_records = 0;
+    uint64_t ai_context_size = 0;
+    std::string ai_context_sha256;
+    uint32_t ai_overrides_total = 0;
+    uint32_t ai_overrides_applied = 0;
+    uint32_t ai_overrides_rejected = 0;
+    uint32_t ai_overrides_unmatched = 0;
+    uint64_t ai_overrides_status_size = 0;
+    std::string ai_overrides_status_sha256;
+    uint64_t ai_overrides_example_size = 0;
+    std::string ai_overrides_example_sha256;
     uint32_t previous_aliases = 0;
     uint32_t migrated_aliases = 0;
 };
@@ -60,6 +71,7 @@ bool generate_dump_cs(const void *libunity_base,
                       const char *libunity_path,
                       const char *game_data_dir,
                       const std::string &previous_alias_map,
+                      const std::string &ai_overrides,
                       const VersionProfile &profile,
                       DumpResult &result);
 

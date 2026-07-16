@@ -346,6 +346,7 @@ enum class AliasSource : uint8_t {
     Arm64FieldAccess,
     Interprocedural,
     EventDiGraph,
+    AiOverride,
     PreviousVersion,
 };
 
@@ -418,7 +419,22 @@ struct MethodAnalysis {
     std::vector<uint32_t> propagated_fields_read;
     std::vector<uint32_t> propagated_fields_written;
     uint32_t unresolved_indirect_calls = 0;
+    uint32_t instruction_count = 0;
+    uint32_t basic_block_count = 0;
+    uint32_t branch_count = 0;
+    uint32_t conditional_branch_count = 0;
     uint8_t interprocedural_depth = 0;
+};
+
+struct AiOverrideRow {
+    uint32_t line = 0;
+    std::string kind;
+    std::string fingerprint;
+    std::string alias;
+    std::string reason;
+    std::string status;
+    std::string details;
+    bool applied = false;
 };
 
 struct InstanceField {
@@ -784,12 +800,13 @@ class DumpGenerator {
 public:
     DumpGenerator(const void *libunity_base, const std::vector<uint8_t> &metadata,
                   const char *libunity_path, std::string_view previous_alias_map,
-                  const VersionProfile &profile, bool quiet)
+                  std::string_view ai_overrides, const VersionProfile &profile, bool quiet)
             : base_(reinterpret_cast<uintptr_t>(libunity_base)),
               metadata_(metadata, profile.metadata_version),
               readable_maps_(base_, profile.runtime_image_span),
               libunity_path_(libunity_path ? libunity_path : ""),
               previous_alias_map_(previous_alias_map),
+              ai_overrides_input_(ai_overrides),
               profile_(profile),
               quiet_(quiet) {
     }
@@ -835,6 +852,9 @@ public:
                   const std::string &native_symbols_path,
                   const std::string &ida_import_path,
                   const std::string &ghidra_import_path,
+                  const std::string &ai_context_path,
+                  const std::string &ai_overrides_status_path,
+                  const std::string &ai_overrides_example_path,
                   DumpResult &result) {
         if (!initialize()) {
             return false;
@@ -844,16 +864,25 @@ public:
             return false;
         }
         load_previous_aliases();
+        load_ai_overrides();
 
         const std::string temporary_event_di_graph_path = event_di_graph_path + ".tmp";
         const std::string temporary_native_symbols_path = native_symbols_path + ".tmp";
         const std::string temporary_ida_import_path = ida_import_path + ".tmp";
         const std::string temporary_ghidra_import_path = ghidra_import_path + ".tmp";
+        const std::string temporary_ai_context_path = ai_context_path + ".tmp";
+        const std::string temporary_ai_overrides_status_path =
+                ai_overrides_status_path + ".tmp";
+        const std::string temporary_ai_overrides_example_path =
+                ai_overrides_example_path + ".tmp";
         const auto cleanup_analysis_exports = [&]() {
             std::remove(temporary_event_di_graph_path.c_str());
             std::remove(temporary_native_symbols_path.c_str());
             std::remove(temporary_ida_import_path.c_str());
             std::remove(temporary_ghidra_import_path.c_str());
+            std::remove(temporary_ai_context_path.c_str());
+            std::remove(temporary_ai_overrides_status_path.c_str());
+            std::remove(temporary_ai_overrides_example_path.c_str());
         };
         cleanup_analysis_exports();
 
@@ -899,7 +928,16 @@ public:
             !write_event_di_graph(temporary_event_di_graph_path, result) ||
             !write_native_symbols(temporary_native_symbols_path, result) ||
             !write_disassembler_imports(temporary_ida_import_path,
-                                        temporary_ghidra_import_path, result)) {
+                                        temporary_ghidra_import_path, result) ||
+            !write_ai_context(temporary_ai_context_path, result) ||
+            !write_ai_override_status(temporary_ai_overrides_status_path, result) ||
+            !write_text_artifact(
+                    temporary_ai_overrides_example_path,
+                    "kind,structural_fingerprint,alias,reason\n"
+                    "method,so2:000000000000000000000000,MeaningfulMethodName,"
+                    "Replace fingerprint and describe AI evidence\n",
+                    result.ai_overrides_example_size,
+                    result.ai_overrides_example_sha256)) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
             std::remove(temporary_xrefs_path.c_str());
@@ -953,7 +991,12 @@ public:
             result.event_di_graph_sha256.empty() || result.native_symbols == 0 ||
             result.native_symbols_size == 0 || result.native_symbols_sha256.empty() ||
             result.ida_import_size == 0 || result.ida_import_sha256.empty() ||
-            result.ghidra_import_size == 0 || result.ghidra_import_sha256.empty()) {
+            result.ghidra_import_size == 0 || result.ghidra_import_sha256.empty() ||
+            result.ai_context_records == 0 || result.ai_context_size == 0 ||
+            result.ai_context_sha256.empty() || result.ai_overrides_status_size == 0 ||
+            result.ai_overrides_status_sha256.empty() ||
+            result.ai_overrides_example_size == 0 ||
+            result.ai_overrides_example_sha256.empty()) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
             std::remove(temporary_readable_path.c_str());
@@ -977,7 +1020,12 @@ public:
         if (std::rename(temporary_event_di_graph_path.c_str(), event_di_graph_path.c_str()) != 0 ||
             std::rename(temporary_native_symbols_path.c_str(), native_symbols_path.c_str()) != 0 ||
             std::rename(temporary_ida_import_path.c_str(), ida_import_path.c_str()) != 0 ||
-            std::rename(temporary_ghidra_import_path.c_str(), ghidra_import_path.c_str()) != 0) {
+            std::rename(temporary_ghidra_import_path.c_str(), ghidra_import_path.c_str()) != 0 ||
+            std::rename(temporary_ai_context_path.c_str(), ai_context_path.c_str()) != 0 ||
+            std::rename(temporary_ai_overrides_status_path.c_str(),
+                        ai_overrides_status_path.c_str()) != 0 ||
+            std::rename(temporary_ai_overrides_example_path.c_str(),
+                        ai_overrides_example_path.c_str()) != 0) {
             std::remove(temporary_path.c_str());
             std::remove(temporary_aliases_path.c_str());
             std::remove(temporary_readable_path.c_str());
@@ -1022,6 +1070,9 @@ public:
              result.semantic_xrefs, result.version_diff_rows);
         LOGI("Generated event-di-graph.csv: %u rows; native-symbols.csv: %u rows",
              result.event_di_edges, result.native_symbols);
+        LOGI("Generated ai-context.jsonl: %u records; AI overrides=%u/%u applied",
+             result.ai_context_records, result.ai_overrides_applied,
+             result.ai_overrides_total);
         return true;
     }
 
@@ -1063,7 +1114,7 @@ private:
     static constexpr uint16_t kGenericDefaultConstructor = 0x0010;
 
     bool write_contents(std::ostream &output, OutputMode mode) {
-        output << "// so2_dumper v1.6.0\n"
+        output << "// so2_dumper v1.7.0\n"
                << "// Address mode: ELF-relative (ASLR-independent)\n";
         if (mode == OutputMode::Readable) {
             output << "// Readable aliases are inferred; original names remain in dump.cs\n";
@@ -2128,6 +2179,7 @@ private:
             case AliasSource::Arm64FieldAccess: return "arm64_field_access";
             case AliasSource::Interprocedural: return "interprocedural";
             case AliasSource::EventDiGraph: return "event_di_graph";
+            case AliasSource::AiOverride: return "ai_override";
             case AliasSource::PreviousVersion: return "previous_version";
             default: return "none";
         }
@@ -2150,6 +2202,7 @@ private:
             case AliasSource::SerializationAttribute: source_score = 98; break;
             case AliasSource::StateMachineAttribute: source_score = 96; break;
             case AliasSource::InterfaceVtable: source_score = 94; break;
+            case AliasSource::AiOverride: source_score = 99; break;
             case AliasSource::EventDiGraph: source_score = 90; break;
             case AliasSource::Arm64StringXref: source_score = 84; break;
             case AliasSource::Arm64CallGraph: source_score = 80; break;
@@ -2247,6 +2300,37 @@ private:
         }
     }
 
+    void store_alias_fingerprint(std::string_view kind, uint32_t index,
+                                 const std::string &structural,
+                                 const std::string &matching,
+                                 const std::string &neighborhood) {
+        auto store = [index, &structural, &matching, &neighborhood](
+                std::vector<std::string> &structural_values,
+                std::vector<std::string> &matching_values,
+                std::vector<std::string> &neighborhood_values) {
+            if (index >= structural_values.size()) return;
+            structural_values[index] = structural;
+            matching_values[index] = matching;
+            neighborhood_values[index] = neighborhood;
+        };
+        if (kind == "type") {
+            store(type_fingerprints_, type_matching_fingerprints_,
+                  type_neighborhood_fingerprints_);
+        } else if (kind == "field") {
+            store(field_fingerprints_, field_matching_fingerprints_,
+                  field_neighborhood_fingerprints_);
+        } else if (kind == "property") {
+            store(property_fingerprints_, property_matching_fingerprints_,
+                  property_neighborhood_fingerprints_);
+        } else if (kind == "event") {
+            store(event_fingerprints_, event_matching_fingerprints_,
+                  event_neighborhood_fingerprints_);
+        } else if (kind == "method") {
+            store(method_fingerprints_, method_matching_fingerprints_,
+                  method_neighborhood_fingerprints_);
+        }
+    }
+
     static std::string structural_fingerprint(std::string_view descriptor) {
         const std::string digest = sha256(
                 reinterpret_cast<const uint8_t *>(descriptor.data()), descriptor.size());
@@ -2334,6 +2418,26 @@ private:
             return false;
         }
         return std::all_of(value.begin(), value.end(), identifier_character);
+    }
+
+    static bool csharp_keyword(std::string_view value) {
+        constexpr std::string_view keywords[] = {
+                "abstract", "as", "base", "bool", "break", "byte", "case",
+                "catch", "char", "checked", "class", "const", "continue",
+                "decimal", "default", "delegate", "do", "double", "else",
+                "enum", "event", "explicit", "extern", "false", "finally",
+                "fixed", "float", "for", "foreach", "goto", "if", "implicit",
+                "in", "int", "interface", "internal", "is", "lock", "long",
+                "namespace", "new", "null", "object", "operator", "out",
+                "override", "params", "private", "protected", "public",
+                "readonly", "ref", "return", "sbyte", "sealed", "short",
+                "sizeof", "stackalloc", "static", "string", "struct", "switch",
+                "this", "throw", "true", "try", "typeof", "uint", "ulong",
+                "unchecked", "unsafe", "ushort", "using", "virtual", "void",
+                "volatile", "while",
+        };
+        return std::find(std::begin(keywords), std::end(keywords), value) !=
+               std::end(keywords);
     }
 
     static bool parse_uint32_text(std::string_view value, uint32_t &result) {
@@ -2482,6 +2586,124 @@ private:
             }
             line_start = newline + 1;
         }
+    }
+
+    static bool supported_ai_override_kind(std::string_view kind) {
+        return kind == "type" || kind == "field" || kind == "property" ||
+               kind == "event" || kind == "method";
+    }
+
+    static bool valid_structural_fingerprint(std::string_view fingerprint) {
+        if (fingerprint.size() != 28 || !fingerprint.starts_with("so2:")) return false;
+        for (const char character : fingerprint.substr(4)) {
+            if (!((character >= '0' && character <= '9') ||
+                  (character >= 'a' && character <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void load_ai_overrides() {
+        ai_override_rows_.clear();
+        ai_override_by_key_.clear();
+        if (ai_overrides_input_.empty()) return;
+        if (ai_overrides_input_.size() > 4U * 1024U * 1024U) {
+            ai_override_rows_.push_back({0, "", "", "", "", "rejected",
+                                         "input_too_large", false});
+            return;
+        }
+        size_t line_start = 0;
+        uint32_t line_number = 0;
+        std::vector<std::string> columns;
+        while (line_start <= ai_overrides_input_.size()) {
+            const size_t newline = ai_overrides_input_.find('\n', line_start);
+            size_t line_end = newline == std::string_view::npos
+                              ? ai_overrides_input_.size() : newline;
+            if (line_end > line_start && ai_overrides_input_[line_end - 1] == '\r') --line_end;
+            const std::string_view line = ai_overrides_input_.substr(
+                    line_start, line_end - line_start);
+            if (line_number == 0) {
+                if (!parse_csv_line(line, columns) || columns.size() != 4 ||
+                    columns[0] != "kind" || columns[1] != "structural_fingerprint" ||
+                    columns[2] != "alias" || columns[3] != "reason") {
+                    ai_override_rows_.push_back({1, "", "", "", "", "rejected",
+                                                 "invalid_header", false});
+                    return;
+                }
+            } else if (!line.empty()) {
+                AiOverrideRow row{};
+                row.line = line_number + 1;
+                if (!parse_csv_line(line, columns) || columns.size() != 4) {
+                    row.status = "rejected";
+                    row.details = "invalid_csv";
+                } else {
+                    row.kind = columns[0];
+                    row.fingerprint = columns[1];
+                    row.alias = columns[2];
+                    row.reason = columns[3];
+                    const std::string key = row.kind + '|' + row.fingerprint;
+                    if (!supported_ai_override_kind(row.kind)) {
+                        row.status = "rejected";
+                        row.details = "unsupported_kind";
+                    } else if (!valid_structural_fingerprint(row.fingerprint)) {
+                        row.status = "rejected";
+                        row.details = "invalid_fingerprint";
+                    } else if (!safe_identifier(row.alias)) {
+                        row.status = "rejected";
+                        row.details = "invalid_alias";
+                    } else if (csharp_keyword(row.alias)) {
+                        row.status = "rejected";
+                        row.details = "reserved_keyword";
+                    } else if (row.reason.size() > 512) {
+                        row.status = "rejected";
+                        row.details = "reason_too_long";
+                    } else if (ai_override_by_key_.contains(key)) {
+                        row.status = "rejected";
+                        row.details = "duplicate_fingerprint";
+                    } else {
+                        row.status = "pending";
+                    }
+                }
+                const size_t row_index = ai_override_rows_.size();
+                ai_override_rows_.push_back(std::move(row));
+                if (ai_override_rows_.back().status == "pending") {
+                    ai_override_by_key_.emplace(
+                            ai_override_rows_.back().kind + '|' +
+                            ai_override_rows_.back().fingerprint,
+                            row_index);
+                }
+                if (ai_override_rows_.size() > 50000) {
+                    ai_override_rows_.push_back({line_number + 2, "", "", "", "",
+                                                 "rejected", "too_many_rows", false});
+                    break;
+                }
+            }
+            ++line_number;
+            if (newline == std::string_view::npos) break;
+            line_start = newline + 1;
+        }
+        LOGI("Loaded AI override input: %zu candidate rows", ai_override_rows_.size());
+    }
+
+    std::string apply_ai_override(std::string_view kind, uint32_t index,
+                                  const std::string &fingerprint,
+                                  std::string candidate,
+                                  AliasConfidence &confidence,
+                                  AliasSource &source) {
+        const auto found = ai_override_by_key_.find(std::string(kind) + '|' + fingerprint);
+        if (found == ai_override_by_key_.end() ||
+            found->second >= ai_override_rows_.size()) {
+            return candidate;
+        }
+        AiOverrideRow &row = ai_override_rows_[found->second];
+        if (row.status != "pending" || row.applied) return candidate;
+        row.applied = true;
+        row.status = "applied";
+        row.details = "matched_index=" + std::to_string(index);
+        confidence = AliasConfidence::Semantic;
+        source = AliasSource::AiOverride;
+        return row.alias;
     }
 
     static bool semantic_confidence(AliasConfidence confidence) {
@@ -2683,6 +2905,9 @@ private:
         alias = apply_previous_alias(kind, index, original, std::move(alias), confidence, source,
                                      fingerprint, matching_fingerprint,
                                      neighborhood_fingerprint, match);
+        alias = apply_ai_override(kind, index, fingerprint, std::move(alias), confidence, source);
+        store_alias_fingerprint(kind, index, fingerprint, matching_fingerprint,
+                                neighborhood_fingerprint);
         const AliasAssessment assessment = assess_alias(kind, index, confidence, source);
         store_alias_assessment(kind, index, assessment);
         record_version_diff(kind, index, original, alias, fingerprint, matching_fingerprint,
@@ -3205,6 +3430,9 @@ private:
                               int64_t offset, bool load, uint32_t destination,
                               size_t size, bool simd, std::array<RegisterState, 32> &registers,
                               MethodAnalysis &analysis) {
+        if (!load && !simd && size == sizeof(uint64_t) && destination < registers.size()) {
+            append_register_methods(registers[destination], analysis.callback_targets);
+        }
         if ((base_register.kind == RegisterKind::ThisOffset ||
              base_register.kind == RegisterKind::ObjectInstance) &&
             load && !simd && size == sizeof(uint64_t) && offset == 0 &&
@@ -3306,6 +3534,7 @@ private:
             return;
         }
         std::array<RegisterState, 32> registers{};
+        std::set<uint32_t> basic_block_offsets{0};
         const uint32_t owner_type = method.declaring_type;
         if ((method.flags & kStatic) == 0) {
             registers[0] = {RegisterKind::ThisOffset, 0, owner_type};
@@ -3317,6 +3546,38 @@ private:
             const uint32_t instruction = read_value<uint32_t>(
                     reinterpret_cast<const void *>(pc));
             const uintptr_t pc_rva = pc - base_;
+            ++analysis.instruction_count;
+
+            const auto record_block_target = [&](int64_t displacement) {
+                const int64_t target = static_cast<int64_t>(pc) + displacement;
+                if (target >= static_cast<int64_t>(pointer) &&
+                    target < static_cast<int64_t>(end) && ((target - pointer) & 3) == 0) {
+                    basic_block_offsets.insert(static_cast<uint32_t>(target - pointer));
+                }
+            };
+
+            if ((instruction & 0x7C000000U) == 0x14000000U &&
+                (instruction & 0xFC000000U) != 0x94000000U) {
+                ++analysis.branch_count;
+                const int64_t displacement =
+                        sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
+                record_block_target(displacement);
+            } else if ((instruction & 0xFF000010U) == 0x54000000U) {
+                ++analysis.branch_count;
+                ++analysis.conditional_branch_count;
+                record_block_target(sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
+                if (pc + 4 < end) basic_block_offsets.insert(static_cast<uint32_t>(pc + 4 - pointer));
+            } else if ((instruction & 0x7E000000U) == 0x34000000U) {
+                ++analysis.branch_count;
+                ++analysis.conditional_branch_count;
+                record_block_target(sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
+                if (pc + 4 < end) basic_block_offsets.insert(static_cast<uint32_t>(pc + 4 - pointer));
+            } else if ((instruction & 0x7E000000U) == 0x36000000U) {
+                ++analysis.branch_count;
+                ++analysis.conditional_branch_count;
+                record_block_target(sign_extend((instruction >> 5U) & 0x3FFFU, 14) << 2U);
+                if (pc + 4 < end) basic_block_offsets.insert(static_cast<uint32_t>(pc + 4 - pointer));
+            }
 
             if ((instruction & 0xFC000000U) == 0x94000000U) {
                 const int64_t displacement =
@@ -3366,6 +3627,17 @@ private:
                 const int64_t target = static_cast<int64_t>(pc_rva & ~uintptr_t{0xFFF}) +
                                        (sign_extend(encoded, 21) << 12U);
                 registers[instruction & 31U] = {RegisterKind::RuntimeAddress, target};
+                continue;
+            }
+            if ((instruction & 0x3B000000U) == 0x18000000U &&
+                (instruction & (1U << 26U)) == 0 &&
+                ((instruction >> 30U) & 3U) == 1U) {
+                const int64_t target = static_cast<int64_t>(pc_rva) +
+                                       (sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
+                const uint32_t destination = instruction & 31U;
+                const RegisterState literal{RegisterKind::RuntimeAddress, target};
+                handle_memory_access(owner_type, literal, 0, true, destination,
+                                     sizeof(uint64_t), false, registers, analysis);
                 continue;
             }
             if ((instruction & 0x9F000000U) == 0x10000000U) {
@@ -3470,8 +3742,26 @@ private:
                 continue;
             }
 
-            if ((instruction & 0x7C000000U) == 0x14000000U ||
-                (instruction & 0xFFFFFC1FU) == 0xD65F0000U) {
+            if ((instruction & 0xFF000010U) == 0x54000000U ||
+                (instruction & 0x7E000000U) == 0x34000000U ||
+                (instruction & 0x7E000000U) == 0x36000000U) {
+                continue;
+            }
+            if ((instruction & 0x7C000000U) == 0x14000000U &&
+                (instruction & 0xFC000000U) != 0x94000000U) {
+                const int64_t displacement =
+                        sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
+                const uintptr_t target = static_cast<uintptr_t>(
+                        static_cast<int64_t>(pc) + displacement);
+                const auto found = methods_by_pointer_.find(target);
+                if (found != methods_by_pointer_.end()) {
+                    analysis.calls.insert(analysis.calls.end(), found->second.begin(),
+                                          found->second.end());
+                }
+                registers.fill({});
+                continue;
+            }
+            if ((instruction & 0xFFFFFC1FU) == 0xD65F0000U) {
                 registers.fill({});
                 continue;
             }
@@ -3495,6 +3785,7 @@ private:
         deduplicate(analysis.fields_read);
         deduplicate(analysis.fields_written);
         deduplicate(analysis.virtual_dispatches);
+        analysis.basic_block_count = static_cast<uint32_t>(basic_block_offsets.size());
         analysis.calls.erase(
                 std::remove(analysis.calls.begin(), analysis.calls.end(), method_index),
                 analysis.calls.end());
@@ -4055,31 +4346,56 @@ private:
 
     bool prepare_evidence_catalog() {
         method_caller_counts_.assign(profile_.counts.methods, 0);
+        method_callers_.assign(profile_.counts.methods, {});
         method_graph_edge_counts_.assign(profile_.counts.methods, 0);
+        method_event_di_edges_.assign(profile_.counts.methods, {});
         field_read_reference_counts_.assign(profile_.counts.fields, 0);
         field_write_reference_counts_.assign(profile_.counts.fields, 0);
-        for (const MethodAnalysis &analysis : method_analysis_) {
+        field_readers_.assign(profile_.counts.fields, {});
+        field_writers_.assign(profile_.counts.fields, {});
+        for (uint32_t source_method = 0; source_method < method_analysis_.size(); ++source_method) {
+            const MethodAnalysis &analysis = method_analysis_[source_method];
             for (const uint32_t target : analysis.calls) {
-                if (target < method_caller_counts_.size()) ++method_caller_counts_[target];
+                if (target < method_caller_counts_.size()) {
+                    ++method_caller_counts_[target];
+                    if (method_callers_[target].size() < 32) {
+                        method_callers_[target].push_back(source_method);
+                    }
+                }
             }
             for (const uint32_t field : analysis.fields_read) {
                 if (field < field_read_reference_counts_.size()) {
                     ++field_read_reference_counts_[field];
+                    if (field_readers_[field].size() < 32) {
+                        field_readers_[field].push_back(source_method);
+                    }
                 }
             }
             for (const uint32_t field : analysis.fields_written) {
                 if (field < field_write_reference_counts_.size()) {
                     ++field_write_reference_counts_[field];
+                    if (field_writers_[field].size() < 32) {
+                        field_writers_[field].push_back(source_method);
+                    }
                 }
             }
         }
         for (const EventDiEdge &edge : event_di_edges_) {
             if (edge.source_method < method_graph_edge_counts_.size()) {
                 ++method_graph_edge_counts_[edge.source_method];
+                if (method_event_di_edges_[edge.source_method].size() < 16) {
+                    method_event_di_edges_[edge.source_method].push_back(
+                            static_cast<uint32_t>(&edge - event_di_edges_.data()));
+                }
             }
             if (edge.target_method >= 0 &&
                 static_cast<uint32_t>(edge.target_method) < method_graph_edge_counts_.size()) {
                 ++method_graph_edge_counts_[static_cast<uint32_t>(edge.target_method)];
+                const uint32_t target = static_cast<uint32_t>(edge.target_method);
+                if (method_event_di_edges_[target].size() < 16) {
+                    method_event_di_edges_[target].push_back(
+                            static_cast<uint32_t>(&edge - event_di_edges_.data()));
+                }
             }
         }
         return true;
@@ -4385,6 +4701,19 @@ private:
         event_assessments_.assign(profile_.counts.events, {});
         type_fingerprints_.assign(profile_.counts.type_definitions, {});
         type_matching_fingerprints_.assign(profile_.counts.type_definitions, {});
+        type_neighborhood_fingerprints_.assign(profile_.counts.type_definitions, {});
+        field_fingerprints_.assign(profile_.counts.fields, {});
+        field_matching_fingerprints_.assign(profile_.counts.fields, {});
+        field_neighborhood_fingerprints_.assign(profile_.counts.fields, {});
+        property_fingerprints_.assign(profile_.counts.properties, {});
+        property_matching_fingerprints_.assign(profile_.counts.properties, {});
+        property_neighborhood_fingerprints_.assign(profile_.counts.properties, {});
+        event_fingerprints_.assign(profile_.counts.events, {});
+        event_matching_fingerprints_.assign(profile_.counts.events, {});
+        event_neighborhood_fingerprints_.assign(profile_.counts.events, {});
+        method_fingerprints_.assign(profile_.counts.methods, {});
+        method_matching_fingerprints_.assign(profile_.counts.methods, {});
+        method_neighborhood_fingerprints_.assign(profile_.counts.methods, {});
         type_confidences_.assign(profile_.counts.type_definitions, AliasConfidence::None);
         type_sources_.assign(profile_.counts.type_definitions, AliasSource::None);
         type_assessments_.assign(profile_.counts.type_definitions, {});
@@ -5343,6 +5672,595 @@ private:
                 OutputMode::Readable);
     }
 
+    static std::string json_escape(std::string_view value) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string result;
+        result.reserve(value.size() + 8);
+        for (const unsigned char character : value) {
+            switch (character) {
+                case '"': result += "\\\""; break;
+                case '\\': result += "\\\\"; break;
+                case '\b': result += "\\b"; break;
+                case '\f': result += "\\f"; break;
+                case '\n': result += "\\n"; break;
+                case '\r': result += "\\r"; break;
+                case '\t': result += "\\t"; break;
+                default:
+                    if (character < 0x20U) {
+                        result += "\\u00";
+                        result += kHex[character >> 4U];
+                        result += kHex[character & 0xFU];
+                    } else {
+                        result += static_cast<char>(character);
+                    }
+                    break;
+            }
+        }
+        return result;
+    }
+
+    static void write_json_string(std::ostream &output, std::string_view value) {
+        output << '"' << json_escape(value) << '"';
+    }
+
+    bool write_generic_parameters_json(std::ostream &output, int16_t container_index) {
+        output << '[';
+        if (container_index < 0) {
+            output << ']';
+            return true;
+        }
+        const uint8_t *container = metadata_.record(kGenericContainers, container_index, 16);
+        if (!container) return false;
+        const int32_t count = read_value<int32_t>(container + 4);
+        const int32_t start = read_value<int32_t>(container + 12);
+        if (count < 0 || count > 64) return false;
+        for (int32_t local = 0; local < count; ++local) {
+            GenericParameterDefinition parameter{};
+            if (!read_generic_parameter(start + local, parameter)) return false;
+            if (local) output << ',';
+            output << "{\"position\":" << parameter.index_in_owner
+                   << ",\"original\":";
+            write_json_string(output, metadata_.string(parameter.name_index));
+            output << ",\"alias\":";
+            write_json_string(output, generic_parameter_display_name(
+                    parameter, OutputMode::Readable));
+            output << ",\"flags\":" << parameter.flags << ",\"constraints\":[";
+            bool first = true;
+            if ((parameter.flags & kGenericReferenceType) != 0) {
+                write_json_string(output, "class");
+                first = false;
+            } else if ((parameter.flags & kGenericValueType) != 0) {
+                write_json_string(output, "struct");
+                first = false;
+            }
+            for (uint32_t index = 0; index < parameter.constraints_count; ++index) {
+                const uint8_t *constraint = metadata_.record(
+                        kGenericParameterConstraints,
+                        static_cast<int64_t>(parameter.constraints_start) + index, 4);
+                if (!constraint) return false;
+                const int32_t runtime_index = read_value<int32_t>(constraint);
+                if (runtime_index < 0 || static_cast<uint32_t>(runtime_index) >= type_count_) {
+                    return false;
+                }
+                if (!first) output << ',';
+                first = false;
+                write_json_string(output, type_name(static_cast<uint32_t>(runtime_index),
+                                                    false, 0, OutputMode::Readable));
+            }
+            if ((parameter.flags & kGenericValueType) == 0 &&
+                (parameter.flags & kGenericDefaultConstructor) != 0) {
+                if (!first) output << ',';
+                write_json_string(output, "new()");
+            }
+            output << "]}";
+        }
+        output << ']';
+        return true;
+    }
+
+    void write_method_references_json(std::ostream &output,
+                                      const std::vector<uint32_t> &methods,
+                                      size_t limit = 32) const {
+        output << '[';
+        bool first = true;
+        size_t emitted = 0;
+        for (const uint32_t method_index : methods) {
+            if (emitted++ >= limit || method_index >= profile_.counts.methods) break;
+            if (!first) output << ',';
+            first = false;
+            output << "{\"index\":" << method_index << ",\"owner\":";
+            write_json_string(output, method_owner_name(method_index));
+            output << ",\"name\":";
+            write_json_string(output, method_xref_name(method_index));
+            output << '}';
+        }
+        output << ']';
+    }
+
+    void write_field_references_json(std::ostream &output,
+                                     const std::vector<uint32_t> &fields,
+                                     size_t limit = 32) const {
+        output << '[';
+        bool first = true;
+        size_t emitted = 0;
+        for (const uint32_t field_index : fields) {
+            if (emitted++ >= limit || field_index >= profile_.counts.fields) break;
+            if (!first) output << ',';
+            first = false;
+            output << "{\"index\":" << field_index << ",\"name\":";
+            write_json_string(output, field_xref_name(field_index));
+            output << '}';
+        }
+        output << ']';
+    }
+
+    std::string arm64_code_fingerprint(uint32_t method_index) const {
+        if (method_index >= method_pointers_.size()) return {};
+        const uintptr_t pointer = method_pointers_[method_index];
+        if (!pointer) return {};
+        const auto next = std::upper_bound(sorted_method_pointers_.begin(),
+                                           sorted_method_pointers_.end(), pointer);
+        uintptr_t end = next == sorted_method_pointers_.end()
+                        ? pointer + sizeof(uint32_t) : *next;
+        end = std::min(end, pointer + kMaxMethodScan);
+        end = std::min(end, base_ + profile_.text_end_rva);
+        if (end <= pointer || !address_valid(pointer, end - pointer)) return {};
+        std::vector<uint32_t> normalized;
+        normalized.reserve((end - pointer) / sizeof(uint32_t));
+        for (uintptr_t pc = pointer; pc + 4 <= end; pc += 4) {
+            uint32_t instruction = read_value<uint32_t>(reinterpret_cast<const void *>(pc));
+            if ((instruction & 0x7C000000U) == 0x14000000U) {
+                instruction &= 0xFC000000U;
+            } else if ((instruction & 0x9F000000U) == 0x90000000U ||
+                       (instruction & 0x9F000000U) == 0x10000000U) {
+                instruction &= 0x9F00001FU;
+            } else if ((instruction & 0x3B000000U) == 0x18000000U) {
+                instruction &= 0xFF00001FU;
+            } else if ((instruction & 0xFF000010U) == 0x54000000U) {
+                instruction &= 0xFF00001FU;
+            } else if ((instruction & 0x7E000000U) == 0x34000000U) {
+                instruction &= 0xFF00001FU;
+            } else if ((instruction & 0x7E000000U) == 0x36000000U) {
+                instruction &= 0xFFF8001FU;
+            }
+            normalized.push_back(instruction);
+        }
+        if (normalized.empty()) return {};
+        const std::string digest = sha256(
+                reinterpret_cast<const uint8_t *>(normalized.data()),
+                normalized.size() * sizeof(uint32_t));
+        return "so2code:" + digest.substr(0, 24);
+    }
+
+    bool write_ai_override_status(const std::string &temporary_path, DumpResult &result) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) return false;
+        std::ostream output(&buffer);
+        output << "line,kind,structural_fingerprint,alias,status,reason,details\n";
+        uint32_t applied = 0;
+        uint32_t rejected = 0;
+        uint32_t unmatched = 0;
+        for (AiOverrideRow &row : ai_override_rows_) {
+            if (row.status == "pending") {
+                row.status = "unmatched";
+                row.details = "fingerprint_not_found";
+            }
+            applied += row.status == "applied";
+            rejected += row.status == "rejected";
+            unmatched += row.status == "unmatched";
+            output << row.line << ',' << csv_escape(row.kind) << ','
+                   << csv_escape(row.fingerprint) << ',' << csv_escape(row.alias) << ','
+                   << csv_escape(row.status) << ',' << csv_escape(row.reason) << ','
+                   << csv_escape(row.details) << '\n';
+        }
+        output.flush();
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (!stream_ok || !closed || size == 0) return false;
+        result.ai_overrides_total = static_cast<uint32_t>(ai_override_rows_.size());
+        result.ai_overrides_applied = applied;
+        result.ai_overrides_rejected = rejected;
+        result.ai_overrides_unmatched = unmatched;
+        result.ai_overrides_status_size = size;
+        result.ai_overrides_status_sha256 = std::move(digest);
+        return true;
+    }
+
+    bool write_ai_context(const std::string &temporary_path, DumpResult &result) {
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) return false;
+        std::ostream output(&buffer);
+        uint32_t records = 0;
+        const auto assessment_fields = [&output](const AliasAssessment &assessment) {
+            output << ",\"confidence_score\":" << assessment.score
+                   << ",\"evidence\":";
+            write_json_string(output, assessment.evidence);
+        };
+
+        for (uint32_t image_index = 0; image_index < metadata_.count(kImages); ++image_index) {
+            ImageDefinition image{};
+            if (!read_image(image_index, image)) return false;
+            const std::string image_name(metadata_.string(image.name_index));
+            for (uint32_t local_type = 0; local_type < image.type_count; ++local_type) {
+                const uint32_t type_index = static_cast<uint32_t>(image.type_start) + local_type;
+                TypeDefinition definition{};
+                if (!read_type_definition(type_index, definition) ||
+                    definition.byval_type_index < 0) return false;
+                const uint32_t owner_runtime_type =
+                        static_cast<uint32_t>(definition.byval_type_index);
+                const std::string owner_original = type_name(owner_runtime_type);
+                const std::string owner_alias = type_name(owner_runtime_type, false, 0,
+                                                          OutputMode::Readable);
+                if (!type_aliases_[type_index].empty()) {
+                    output << "{\"schema\":\"so2.ai-context.v1\",\"kind\":\"type\","
+                              "\"index\":" << type_index << ",\"structural_fingerprint\":";
+                    write_json_string(output, type_fingerprints_[type_index]);
+                    output << ",\"matching_fingerprint\":";
+                    write_json_string(output, type_matching_fingerprints_[type_index]);
+                    output << ",\"neighborhood_fingerprint\":";
+                    write_json_string(output, type_neighborhood_fingerprints_[type_index]);
+                    output << ",\"image\":";
+                    write_json_string(output, image_name);
+                    output << ",\"namespace\":";
+                    write_json_string(output, metadata_.string(definition.namespace_index));
+                    output << ",\"original\":";
+                    write_json_string(output, metadata_.string(definition.name_index));
+                    output << ",\"alias\":";
+                    write_json_string(output, type_aliases_[type_index]);
+                    assessment_fields(type_assessments_[type_index]);
+                    output << ",\"flags\":" << definition.flags
+                           << ",\"generic_container_index\":"
+                           << definition.generic_container_index
+                           << ",\"generic_parameters\":";
+                    if (!write_generic_parameters_json(output,
+                                                       definition.generic_container_index)) {
+                        return false;
+                    }
+                    output
+                           << ",\"compiler_generated\":"
+                           << (compiler_generated_types_[type_index] ? "true" : "false")
+                           << ",\"state_machine_source_method_index\":"
+                           << (state_machine_links_[type_index].kind != StateMachineKind::None
+                               ? static_cast<int64_t>(state_machine_links_[type_index].method_index)
+                               : -1)
+                           << ",\"closure_source_method_index\":"
+                           << closure_source_methods_[type_index]
+                           << ",\"shape\":{\"fields\":" << definition.field_count
+                           << ",\"methods\":" << definition.method_count
+                           << ",\"properties\":" << definition.property_count
+                           << ",\"events\":" << definition.event_count
+                           << ",\"interfaces\":" << definition.interfaces_count << '}';
+                    output << ",\"parent_original\":";
+                    write_json_string(output, definition.parent_index >= 0
+                                              ? type_name(static_cast<uint32_t>(definition.parent_index))
+                                              : std::string());
+                    output << ",\"parent_alias\":";
+                    write_json_string(output, definition.parent_index >= 0
+                                              ? type_name(static_cast<uint32_t>(definition.parent_index),
+                                                          false, 0, OutputMode::Readable)
+                                              : std::string());
+                    output << ",\"interfaces\":[";
+                    bool first_interface = true;
+                    for (uint32_t local = 0; local < definition.interfaces_count; ++local) {
+                        const uint8_t *record = metadata_.record(
+                                kInterfaces,
+                                static_cast<int64_t>(definition.interfaces_start) + local, 4);
+                        if (!record) return false;
+                        const int32_t interface_runtime = read_value<int32_t>(record);
+                        if (interface_runtime < 0 ||
+                            static_cast<uint32_t>(interface_runtime) >= type_count_) continue;
+                        if (!first_interface) output << ',';
+                        first_interface = false;
+                        output << "{\"runtime_type_index\":" << interface_runtime
+                               << ",\"original\":";
+                        write_json_string(output, type_name(
+                                static_cast<uint32_t>(interface_runtime)));
+                        output << ",\"alias\":";
+                        write_json_string(output, type_name(
+                                static_cast<uint32_t>(interface_runtime), false, 0,
+                                OutputMode::Readable));
+                        output << '}';
+                    }
+                    output << "]}\n";
+                    ++records;
+                }
+
+                for (uint32_t local = 0; local < definition.field_count; ++local) {
+                    const uint32_t field_index = static_cast<uint32_t>(definition.field_start) + local;
+                    if (field_index >= field_aliases_.size() || field_aliases_[field_index].empty()) {
+                        continue;
+                    }
+                    FieldDefinition field{};
+                    if (!read_field(field_index, field) || field.type_index < 0) return false;
+                    const RuntimeType field_runtime = runtime_type(
+                            static_cast<uint32_t>(field.type_index));
+                    const bool is_static = (field_runtime.attrs & kStatic) != 0;
+                    const bool literal = (field_runtime.attrs & kFieldLiteral) != 0;
+                    const int32_t offset = literal
+                                           ? -1
+                                           : field_offset(type_index, local,
+                                                          definition.is_value_type(), is_static);
+                    int32_t backing_property_index = -1;
+                    std::string_view backing_subject;
+                    if (obfuscated_backing_field(metadata_.string(field.name_index),
+                                                 backing_subject)) {
+                        for (uint32_t property_local = 0;
+                             property_local < definition.property_count; ++property_local) {
+                            PropertyDefinition property{};
+                            const uint32_t candidate =
+                                    static_cast<uint32_t>(definition.property_start) +
+                                    property_local;
+                            if (!read_property(candidate, property)) return false;
+                            if (metadata_.string(property.name_index) == backing_subject) {
+                                backing_property_index = static_cast<int32_t>(candidate);
+                                break;
+                            }
+                        }
+                    }
+                    output << "{\"schema\":\"so2.ai-context.v1\",\"kind\":\"field\","
+                              "\"index\":" << field_index << ",\"structural_fingerprint\":";
+                    write_json_string(output, field_fingerprints_[field_index]);
+                    output << ",\"image\":";
+                    write_json_string(output, image_name);
+                    output << ",\"owner_original\":";
+                    write_json_string(output, owner_original);
+                    output << ",\"owner_alias\":";
+                    write_json_string(output, owner_alias);
+                    output << ",\"original\":";
+                    write_json_string(output, metadata_.string(field.name_index));
+                    output << ",\"alias\":";
+                    write_json_string(output, field_aliases_[field_index]);
+                    assessment_fields(field_assessments_[field_index]);
+                    output << ",\"type_original\":";
+                    write_json_string(output, type_name(static_cast<uint32_t>(field.type_index)));
+                    output << ",\"type_alias\":";
+                    write_json_string(output, type_name(static_cast<uint32_t>(field.type_index),
+                                                        false, 0, OutputMode::Readable));
+                    output << ",\"attributes\":" << field_runtime.attrs
+                           << ",\"static\":" << (is_static ? "true" : "false")
+                           << ",\"offset\":" << offset
+                           << ",\"backing_property_index\":" << backing_property_index
+                           << ",\"readers\":";
+                    write_method_references_json(output, field_readers_[field_index]);
+                    output << ",\"writers\":";
+                    write_method_references_json(output, field_writers_[field_index]);
+                    output << "}\n";
+                    ++records;
+                }
+
+                for (uint32_t local = 0; local < definition.property_count; ++local) {
+                    const uint32_t property_index =
+                            static_cast<uint32_t>(definition.property_start) + local;
+                    if (property_index >= property_aliases_.size() ||
+                        property_aliases_[property_index].empty()) continue;
+                    PropertyDefinition property{};
+                    if (!read_property(property_index, property)) return false;
+                    output << "{\"schema\":\"so2.ai-context.v1\",\"kind\":\"property\","
+                              "\"index\":" << property_index << ",\"structural_fingerprint\":";
+                    write_json_string(output, property_fingerprints_[property_index]);
+                    output << ",\"image\":";
+                    write_json_string(output, image_name);
+                    output << ",\"owner_original\":";
+                    write_json_string(output, owner_original);
+                    output << ",\"owner_alias\":";
+                    write_json_string(output, owner_alias);
+                    output << ",\"original\":";
+                    write_json_string(output, metadata_.string(property.name_index));
+                    output << ",\"alias\":";
+                    write_json_string(output, property_aliases_[property_index]);
+                    assessment_fields(property_assessments_[property_index]);
+                    output << ",\"getter_method_index\":"
+                           << (property.get >= 0
+                               ? static_cast<int64_t>(definition.method_start) + property.get : -1)
+                           << ",\"setter_method_index\":"
+                           << (property.set >= 0
+                               ? static_cast<int64_t>(definition.method_start) + property.set : -1)
+                           << "}\n";
+                    ++records;
+                }
+
+                for (uint32_t local = 0; local < definition.event_count; ++local) {
+                    const uint32_t event_index = static_cast<uint32_t>(definition.event_start) + local;
+                    if (event_index >= event_aliases_.size() || event_aliases_[event_index].empty()) {
+                        continue;
+                    }
+                    EventDefinition event{};
+                    if (!read_event(event_index, event) || event.type_index < 0) return false;
+                    output << "{\"schema\":\"so2.ai-context.v1\",\"kind\":\"event\","
+                              "\"index\":" << event_index << ",\"structural_fingerprint\":";
+                    write_json_string(output, event_fingerprints_[event_index]);
+                    output << ",\"image\":";
+                    write_json_string(output, image_name);
+                    output << ",\"owner_original\":";
+                    write_json_string(output, owner_original);
+                    output << ",\"owner_alias\":";
+                    write_json_string(output, owner_alias);
+                    output << ",\"original\":";
+                    write_json_string(output, metadata_.string(event.name_index));
+                    output << ",\"alias\":";
+                    write_json_string(output, event_aliases_[event_index]);
+                    assessment_fields(event_assessments_[event_index]);
+                    output << ",\"type_original\":";
+                    write_json_string(output, type_name(static_cast<uint32_t>(event.type_index)));
+                    output << ",\"type_alias\":";
+                    write_json_string(output, type_name(static_cast<uint32_t>(event.type_index),
+                                                        false, 0, OutputMode::Readable));
+                    output << ",\"add_method_index\":"
+                           << (event.add >= 0
+                               ? static_cast<int64_t>(definition.method_start) + event.add : -1)
+                           << ",\"remove_method_index\":"
+                           << (event.remove >= 0
+                               ? static_cast<int64_t>(definition.method_start) + event.remove : -1)
+                           << ",\"raise_method_index\":"
+                           << (event.raise >= 0
+                               ? static_cast<int64_t>(definition.method_start) + event.raise : -1)
+                           << "}\n";
+                    ++records;
+                }
+
+                for (uint32_t local = 0; local < definition.method_count; ++local) {
+                    const uint32_t method_index = static_cast<uint32_t>(definition.method_start) + local;
+                    if (method_index >= method_aliases_.size() ||
+                        method_aliases_[method_index].empty()) continue;
+                    MethodDefinition method{};
+                    if (!read_method(method_index, method) || method.return_type < 0) return false;
+                    const MethodAnalysis &analysis = method_analysis_[method_index];
+                    const uintptr_t pointer = method_pointers_[method_index];
+                    output << "{\"schema\":\"so2.ai-context.v1\",\"kind\":\"method\","
+                              "\"index\":" << method_index << ",\"structural_fingerprint\":";
+                    write_json_string(output, method_fingerprints_[method_index]);
+                    output << ",\"matching_fingerprint\":";
+                    write_json_string(output, method_matching_fingerprints_[method_index]);
+                    output << ",\"neighborhood_fingerprint\":";
+                    write_json_string(output, method_neighborhood_fingerprints_[method_index]);
+                    output << ",\"code_fingerprint\":";
+                    write_json_string(output, arm64_code_fingerprint(method_index));
+                    output << ",\"image\":";
+                    write_json_string(output, image_name);
+                    output << ",\"owner_original\":";
+                    write_json_string(output, owner_original);
+                    output << ",\"owner_alias\":";
+                    write_json_string(output, owner_alias);
+                    output << ",\"original\":";
+                    write_json_string(output, metadata_.string(method.name_index));
+                    output << ",\"alias\":";
+                    write_json_string(output, method_aliases_[method_index]);
+                    assessment_fields(method_assessments_[method_index]);
+                    output << ",\"rva\":";
+                    write_json_string(output, pointer ? hex_value(pointer - base_) : "-1");
+                    output << ",\"return_type_original\":";
+                    write_json_string(output, type_name(static_cast<uint32_t>(method.return_type)));
+                    output << ",\"return_type_alias\":";
+                    write_json_string(output, type_name(static_cast<uint32_t>(method.return_type),
+                                                        false, 0, OutputMode::Readable));
+                    output << ",\"flags\":" << method.flags << ",\"slot\":" << method.slot
+                           << ",\"role\":";
+                    switch (method_roles_[method_index]) {
+                        case MethodRole::Getter: write_json_string(output, "getter"); break;
+                        case MethodRole::Setter: write_json_string(output, "setter"); break;
+                        case MethodRole::EventAdd: write_json_string(output, "event_add"); break;
+                        case MethodRole::EventRemove: write_json_string(output, "event_remove"); break;
+                        case MethodRole::EventRaise: write_json_string(output, "event_raise"); break;
+                        default: write_json_string(output, "method"); break;
+                    }
+                    output
+                           << ",\"generic_container_index\":"
+                           << method.generic_container_index
+                           << ",\"generic_parameters\":";
+                    if (!write_generic_parameters_json(output,
+                                                       method.generic_container_index)) {
+                        return false;
+                    }
+                    output << ",\"parameters\":[";
+                    for (uint32_t parameter_local = 0;
+                         parameter_local < method.parameter_count; ++parameter_local) {
+                        ParameterDefinition parameter{};
+                        if (!read_parameter(static_cast<int64_t>(method.parameter_start) +
+                                            parameter_local, parameter) ||
+                            parameter.type_index < 0) return false;
+                        if (parameter_local) output << ',';
+                        output << "{\"position\":" << parameter_local << ",\"name\":";
+                        const std::string_view parameter_name =
+                                metadata_.string(parameter.name_index);
+                        write_json_string(output, is_obfuscated_name(parameter_name)
+                                                  ? "arg" + std::to_string(parameter_local)
+                                                  : std::string(parameter_name));
+                        output << ",\"type_original\":";
+                        write_json_string(output, type_name(
+                                static_cast<uint32_t>(parameter.type_index)));
+                        output << ",\"type_alias\":";
+                        write_json_string(output, type_name(
+                                static_cast<uint32_t>(parameter.type_index), false, 0,
+                                OutputMode::Readable));
+                        output << '}';
+                    }
+                    output << "],\"callers\":";
+                    write_method_references_json(output, method_callers_[method_index]);
+                    output << ",\"calls\":";
+                    write_method_references_json(output, analysis.calls);
+                    output << ",\"indirect_calls\":";
+                    write_method_references_json(output, analysis.indirect_calls);
+                    output << ",\"virtual_calls\":";
+                    write_method_references_json(output, analysis.virtual_calls);
+                    output << ",\"callback_targets\":";
+                    write_method_references_json(output, analysis.callback_targets);
+                    output << ",\"propagated_calls\":";
+                    write_method_references_json(output, analysis.propagated_calls);
+                    output << ",\"fields_read\":";
+                    write_field_references_json(output, analysis.fields_read);
+                    output << ",\"fields_written\":";
+                    write_field_references_json(output, analysis.fields_written);
+                    output << ",\"strings\":[";
+                    bool first_string = true;
+                    size_t strings_emitted = 0;
+                    for (const uint32_t literal : analysis.string_literals) {
+                        if (strings_emitted++ >= 24) break;
+                        if (!first_string) output << ',';
+                        first_string = false;
+                        write_json_string(output, xref_text(metadata_.string_literal(literal), 240));
+                    }
+                    for (const std::string &native : analysis.native_strings) {
+                        if (strings_emitted++ >= 24) break;
+                        if (!first_string) output << ',';
+                        first_string = false;
+                        write_json_string(output, xref_text(native, 240));
+                    }
+                    output << "],\"cfg\":{\"instructions\":" << analysis.instruction_count
+                           << ",\"basic_blocks\":" << analysis.basic_block_count
+                           << ",\"branches\":" << analysis.branch_count
+                           << ",\"conditional_branches\":"
+                           << analysis.conditional_branch_count
+                           << ",\"unresolved_indirect_calls\":"
+                           << analysis.unresolved_indirect_calls << '}';
+                    output << ",\"shared_native_methods\":";
+                    if (pointer) {
+                        const auto shared = methods_by_pointer_.find(pointer);
+                        if (shared != methods_by_pointer_.end()) {
+                            write_method_references_json(output, shared->second, 64);
+                        } else {
+                            output << "[]";
+                        }
+                    } else {
+                        output << "[]";
+                    }
+                    output << ",\"event_di_edges\":[";
+                    bool first_edge = true;
+                    if (method_index < method_event_di_edges_.size()) {
+                        for (const uint32_t edge_index : method_event_di_edges_[method_index]) {
+                            if (edge_index >= event_di_edges_.size()) continue;
+                            const EventDiEdge &edge = event_di_edges_[edge_index];
+                            if (!first_edge) output << ',';
+                            first_edge = false;
+                            output << "{\"relation\":";
+                            write_json_string(output, edge.relation);
+                            output << ",\"source_method_index\":" << edge.source_method
+                                   << ",\"callee_method_index\":" << edge.callee_method
+                                   << ",\"target_method_index\":" << edge.target_method
+                                   << ",\"subject\":";
+                            write_json_string(output, edge.subject);
+                            output << ",\"confidence_score\":" << edge.confidence_score << '}';
+                        }
+                    }
+                    output << "]}\n";
+                    ++records;
+                }
+            }
+        }
+        output.flush();
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (!stream_ok || !closed || failed_ || records == 0) return false;
+        result.ai_context_records = records;
+        result.ai_context_size = size;
+        result.ai_context_sha256 = std::move(digest);
+        LOGI("Generated AI context: %u JSONL records", records);
+        return true;
+    }
+
     bool write_semantic_xrefs(const std::string &temporary_path, DumpResult &result) {
         HashingFileBuffer buffer;
         if (!buffer.open(temporary_path)) {
@@ -6256,6 +7174,7 @@ print("so2_dumper renamed %d functions" % renamed)
     MappedFile mapped_file_;
     std::string libunity_path_;
     std::string_view previous_alias_map_;
+    std::string_view ai_overrides_input_;
     const VersionProfile &profile_;
     bool quiet_;
     uint32_t type_count_ = 0;
@@ -6292,6 +7211,19 @@ print("so2_dumper renamed %d functions" % renamed)
     std::vector<AliasAssessment> event_assessments_;
     std::vector<std::string> type_fingerprints_;
     std::vector<std::string> type_matching_fingerprints_;
+    std::vector<std::string> type_neighborhood_fingerprints_;
+    std::vector<std::string> field_fingerprints_;
+    std::vector<std::string> field_matching_fingerprints_;
+    std::vector<std::string> field_neighborhood_fingerprints_;
+    std::vector<std::string> property_fingerprints_;
+    std::vector<std::string> property_matching_fingerprints_;
+    std::vector<std::string> property_neighborhood_fingerprints_;
+    std::vector<std::string> event_fingerprints_;
+    std::vector<std::string> event_matching_fingerprints_;
+    std::vector<std::string> event_neighborhood_fingerprints_;
+    std::vector<std::string> method_fingerprints_;
+    std::vector<std::string> method_matching_fingerprints_;
+    std::vector<std::string> method_neighborhood_fingerprints_;
     std::vector<AliasConfidence> type_confidences_;
     std::vector<AliasSource> type_sources_;
     std::vector<AliasAssessment> type_assessments_;
@@ -6312,9 +7244,13 @@ print("so2_dumper renamed %d functions" % renamed)
     std::vector<MethodAnalysis> method_analysis_;
     std::vector<EventDiEdge> event_di_edges_;
     std::vector<uint32_t> method_caller_counts_;
+    std::vector<std::vector<uint32_t>> method_callers_;
     std::vector<uint32_t> method_graph_edge_counts_;
+    std::vector<std::vector<uint32_t>> method_event_di_edges_;
     std::vector<uint32_t> field_read_reference_counts_;
     std::vector<uint32_t> field_write_reference_counts_;
+    std::vector<std::vector<uint32_t>> field_readers_;
+    std::vector<std::vector<uint32_t>> field_writers_;
     std::vector<std::vector<uint32_t>> generated_types_by_method_;
     std::vector<uintptr_t> method_pointers_;
     std::vector<uint32_t> method_image_indices_;
@@ -6326,6 +7262,8 @@ print("so2_dumper renamed %d functions" % renamed)
     std::unordered_map<std::string, size_t> previous_by_structural_;
     std::unordered_map<std::string, std::vector<size_t>> previous_by_matching_;
     std::vector<VersionDiffRow> version_diff_rows_;
+    std::vector<AiOverrideRow> ai_override_rows_;
+    std::unordered_map<std::string, size_t> ai_override_by_key_;
     uint32_t previous_alias_count_ = 0;
     uint32_t migrated_aliases_ = 0;
     uint32_t inferred_vtable_offset_ = 0;
@@ -6350,7 +7288,7 @@ bool validate_dump_runtime(const void *libunity_base,
     if (!libunity_base) {
         return false;
     }
-    DumpGenerator generator(libunity_base, metadata, nullptr, {}, profile, true);
+    DumpGenerator generator(libunity_base, metadata, nullptr, {}, {}, profile, true);
     return generator.validate();
 }
 
@@ -6359,6 +7297,7 @@ bool generate_dump_cs(const void *libunity_base,
                       const char *libunity_path,
                       const char *game_data_dir,
                       const std::string &previous_alias_map,
+                      const std::string &ai_overrides,
                       const VersionProfile &profile,
                       DumpResult &result) {
     if (!libunity_base || !libunity_path || !game_data_dir) {
@@ -6374,12 +7313,16 @@ bool generate_dump_cs(const void *libunity_base,
     const std::string native_symbols_path = files_dir + "native-symbols.csv";
     const std::string ida_import_path = files_dir + "ida-import.py";
     const std::string ghidra_import_path = files_dir + "ghidra-import.py";
-    LOGI("Generating canonical, semantic, graph, and disassembler outputs");
+    const std::string ai_context_path = files_dir + "ai-context.jsonl";
+    const std::string ai_overrides_status_path = files_dir + "ai-overrides-status.csv";
+    const std::string ai_overrides_example_path = files_dir + "ai-overrides.example.csv";
+    LOGI("Generating canonical, semantic, graph, AI, and disassembler outputs");
     DumpGenerator generator(libunity_base, metadata, libunity_path, previous_alias_map,
-                            profile, false);
+                            ai_overrides, profile, false);
     return generator.generate(path, readable_path, aliases_path, xrefs_path,
                               version_diff_path, event_di_graph_path, native_symbols_path,
-                              ida_import_path, ghidra_import_path, result);
+                              ida_import_path, ghidra_import_path, ai_context_path,
+                              ai_overrides_status_path, ai_overrides_example_path, result);
 }
 
 } // namespace standoff2

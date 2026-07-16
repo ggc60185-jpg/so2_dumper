@@ -29,7 +29,7 @@ namespace {
 constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
 constexpr size_t kSectionCount = 31;
 constexpr size_t kHeaderSize = 8 + kSectionCount * 12;
-constexpr char kModuleVersion[] = "v1.6.0";
+constexpr char kModuleVersion[] = "v1.7.0";
 constexpr uint64_t kMaxPreviousAliasMapSize = 64ULL * 1024ULL * 1024ULL;
 #if defined(SO2_DUMPER_HOST_TEST)
 constexpr uint32_t kRuntimeReadyAttempts = 2;
@@ -63,9 +63,13 @@ struct OutputPaths {
               native_symbols(files_dir + "native-symbols.csv"),
               ida_import(files_dir + "ida-import.py"),
               ghidra_import(files_dir + "ghidra-import.py"),
+              ai_context(files_dir + "ai-context.jsonl"),
+              ai_overrides_status(files_dir + "ai-overrides-status.csv"),
+              ai_overrides_example(files_dir + "ai-overrides.example.csv"),
               info(files_dir + "so2-dump-info.txt"),
               error(files_dir + "so2-dump-error.txt"),
-              force(files_dir + "so2-force-redump") {
+              force(files_dir + "so2-force-redump"),
+              export_ready(files_dir + "so2-export-ready") {
     }
 
     std::string files_dir;
@@ -79,9 +83,13 @@ struct OutputPaths {
     std::string native_symbols;
     std::string ida_import;
     std::string ghidra_import;
+    std::string ai_context;
+    std::string ai_overrides_status;
+    std::string ai_overrides_example;
     std::string info;
     std::string error;
     std::string force;
+    std::string export_ready;
 };
 
 struct FileIdentity {
@@ -111,8 +119,12 @@ void cleanup_temporary_outputs(const OutputPaths &paths) {
     remove_file(paths.native_symbols + ".tmp");
     remove_file(paths.ida_import + ".tmp");
     remove_file(paths.ghidra_import + ".tmp");
+    remove_file(paths.ai_context + ".tmp");
+    remove_file(paths.ai_overrides_status + ".tmp");
+    remove_file(paths.ai_overrides_example + ".tmp");
     remove_file(paths.info + ".tmp");
     remove_file(paths.error + ".tmp");
+    remove_file(paths.export_ready + ".tmp");
 }
 
 void cleanup_all_outputs(const OutputPaths &paths) {
@@ -127,7 +139,11 @@ void cleanup_all_outputs(const OutputPaths &paths) {
     remove_file(paths.native_symbols);
     remove_file(paths.ida_import);
     remove_file(paths.ghidra_import);
+    remove_file(paths.ai_context);
+    remove_file(paths.ai_overrides_status);
+    remove_file(paths.ai_overrides_example);
     remove_file(paths.info);
+    remove_file(paths.export_ready);
 }
 
 bool write_atomic(const std::string &path, const uint8_t *data, size_t size) {
@@ -151,6 +167,13 @@ bool write_atomic(const std::string &path, const std::string &data) {
     return write_atomic(path, reinterpret_cast<const uint8_t *>(data.data()), data.size());
 }
 
+bool write_export_marker(const OutputPaths &paths, const char *reason) {
+    std::ostringstream marker;
+    marker << "module_version=" << kModuleVersion << "\n"
+           << "reason=" << (reason ? reason : "unknown") << "\n";
+    return write_atomic(paths.export_ready, marker.str());
+}
+
 bool fail_with_report(const OutputPaths &paths,
                       const char *code,
                       const std::string &message,
@@ -169,6 +192,9 @@ bool fail_with_report(const OutputPaths &paths,
            << "complete=false\n";
     if (!write_atomic(paths.error, report.str())) {
         LOGE("Failed writing %s", paths.error.c_str());
+    }
+    if (!write_export_marker(paths, "failure")) {
+        LOGE("Failed writing MediaStore export marker %s", paths.export_ready.c_str());
     }
     return false;
 }
@@ -281,7 +307,8 @@ bool recorded_hash_matches(const std::unordered_map<std::string, std::string> &v
 }
 
 bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path,
-                          const VersionProfile &profile) {
+                          const VersionProfile &profile, uint64_t ai_overrides_size,
+                          const std::string &ai_overrides_sha256) {
     std::unordered_map<std::string, std::string> values;
     FileIdentity libunity{};
     if (!read_info(paths.info, values) ||
@@ -327,6 +354,19 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path,
         !number_at_least(values, "ida_import_size", 1) ||
         !value_is(values, "ghidra_import", paths.ghidra_import) ||
         !number_at_least(values, "ghidra_import_size", 1) ||
+        !value_is(values, "ai_context", paths.ai_context) ||
+        !number_at_least(values, "ai_context_records", 1) ||
+        !number_at_least(values, "ai_context_size", 1) ||
+        !value_is(values, "ai_overrides_status", paths.ai_overrides_status) ||
+        !number_at_least(values, "ai_overrides_status_size", 1) ||
+        !value_is(values, "ai_overrides_example", paths.ai_overrides_example) ||
+        !number_at_least(values, "ai_overrides_example_size", 1) ||
+        !number_is(values, "ai_overrides_input_size", ai_overrides_size) ||
+        !value_is(values, "ai_overrides_input_sha256", ai_overrides_sha256) ||
+        !number_at_least(values, "ai_overrides_total", 0) ||
+        !number_at_least(values, "ai_overrides_applied", 0) ||
+        !number_at_least(values, "ai_overrides_rejected", 0) ||
+        !number_at_least(values, "ai_overrides_unmatched", 0) ||
         !number_at_least(values, "previous_aliases", 0) ||
         !number_at_least(values, "migrated_aliases", 0) ||
         !number_is(values, "structural_aliases", profile.counts.aliases) ||
@@ -358,7 +398,13 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path,
            recorded_hash_matches(values, "ida_import_size", "ida_import_sha256",
                                  paths.ida_import) &&
            recorded_hash_matches(values, "ghidra_import_size", "ghidra_import_sha256",
-                                 paths.ghidra_import);
+                                 paths.ghidra_import) &&
+           recorded_hash_matches(values, "ai_context_size", "ai_context_sha256",
+                                 paths.ai_context) &&
+           recorded_hash_matches(values, "ai_overrides_status_size",
+                                 "ai_overrides_status_sha256", paths.ai_overrides_status) &&
+           recorded_hash_matches(values, "ai_overrides_example_size",
+                                 "ai_overrides_example_sha256", paths.ai_overrides_example);
 }
 
 uint16_t read_u16(const uint8_t *data, size_t offset) {
@@ -599,17 +645,22 @@ bool rebuild(const uint8_t *libunity_base, const VersionProfile &profile,
 
 bool dump_protected_metadata(const void *libunity_base,
                              const char *libunity_path,
-                             const char *game_data_dir) {
+                             const char *game_data_dir,
+                             const std::string &ai_overrides) {
     if (!libunity_base || !libunity_path || !game_data_dir) {
         return false;
     }
 
     const OutputPaths paths(game_data_dir);
     cleanup_temporary_outputs(paths);
+    const uint64_t ai_overrides_size = ai_overrides.size();
+    const std::string ai_overrides_digest = sha256(
+            reinterpret_cast<const uint8_t *>(ai_overrides.data()), ai_overrides.size());
     const bool force_redump = access(paths.force.c_str(), F_OK) == 0;
     const VersionProfile *cached_profile = nullptr;
     for (const VersionProfile &candidate : kSupportedProfiles) {
-        if (cached_outputs_valid(paths, libunity_path, candidate)) {
+        if (cached_outputs_valid(paths, libunity_path, candidate, ai_overrides_size,
+                                 ai_overrides_digest)) {
             cached_profile = &candidate;
             break;
         }
@@ -624,6 +675,7 @@ bool dump_protected_metadata(const void *libunity_base,
     }
 
     const bool preserve_verified_outputs = force_redump && cache_valid;
+    remove_file(paths.export_ready);
     std::string previous_alias_map;
     if (read_file_limited(paths.aliases, kMaxPreviousAliasMapSize, previous_alias_map)) {
         LOGI("Loaded previous alias map for cross-version migration: %zu bytes",
@@ -713,7 +765,7 @@ bool dump_protected_metadata(const void *libunity_base,
 
     DumpResult result{};
     if (!generate_dump_cs(libunity_base, metadata, libunity_path, game_data_dir,
-                          previous_alias_map, profile, result)) {
+                          previous_alias_map, ai_overrides, profile, result)) {
         LOGE("Failed generating %s", paths.dump.c_str());
         return fail("dump_generation_failed",
                     "Failed generating dump, aliases, semantic xrefs, or version diff");
@@ -730,7 +782,12 @@ bool dump_protected_metadata(const void *libunity_base,
         result.native_symbols == 0 || result.native_symbols_size == 0 ||
         result.native_symbols_sha256.empty() || result.ida_import_size == 0 ||
         result.ida_import_sha256.empty() || result.ghidra_import_size == 0 ||
-        result.ghidra_import_sha256.empty()) {
+        result.ghidra_import_sha256.empty() || result.ai_context_records == 0 ||
+        result.ai_context_size == 0 || result.ai_context_sha256.empty() ||
+        result.ai_overrides_status_size == 0 ||
+        result.ai_overrides_status_sha256.empty() ||
+        result.ai_overrides_example_size == 0 ||
+        result.ai_overrides_example_sha256.empty()) {
         std::ostringstream message;
         message << "Generated output fingerprint mismatch: dump=" << result.dump_size << '/'
                 << result.dump_sha256 << " readable=" << result.readable_dump_size << '/'
@@ -741,7 +798,9 @@ bool dump_protected_metadata(const void *libunity_base,
                 << result.version_diff_size << '/' << result.version_diff_sha256 << " graph="
                 << result.event_di_edges << '/' << result.event_di_graph_size << '/'
                 << result.event_di_graph_sha256 << " native=" << result.native_symbols << '/'
-                << result.native_symbols_size << '/' << result.native_symbols_sha256;
+                << result.native_symbols_size << '/' << result.native_symbols_sha256
+                << " ai=" << result.ai_context_records << '/' << result.ai_context_size << '/'
+                << result.ai_context_sha256;
         LOGE("%s", message.str().c_str());
         return fail("output_fingerprint_mismatch", message.str());
     }
@@ -802,13 +861,31 @@ bool dump_protected_metadata(const void *libunity_base,
          << "ghidra_import=" << paths.ghidra_import << "\n"
          << "ghidra_import_size=" << result.ghidra_import_size << "\n"
          << "ghidra_import_sha256=" << result.ghidra_import_sha256 << "\n"
+         << "ai_context=" << paths.ai_context << "\n"
+         << "ai_context_records=" << result.ai_context_records << "\n"
+         << "ai_context_size=" << result.ai_context_size << "\n"
+         << "ai_context_sha256=" << result.ai_context_sha256 << "\n"
+         << "ai_overrides_input_size=" << ai_overrides_size << "\n"
+         << "ai_overrides_input_sha256=" << ai_overrides_digest << "\n"
+         << "ai_overrides_total=" << result.ai_overrides_total << "\n"
+         << "ai_overrides_applied=" << result.ai_overrides_applied << "\n"
+         << "ai_overrides_rejected=" << result.ai_overrides_rejected << "\n"
+         << "ai_overrides_unmatched=" << result.ai_overrides_unmatched << "\n"
+         << "ai_overrides_status=" << paths.ai_overrides_status << "\n"
+         << "ai_overrides_status_size=" << result.ai_overrides_status_size << "\n"
+         << "ai_overrides_status_sha256=" << result.ai_overrides_status_sha256 << "\n"
+         << "ai_overrides_example=" << paths.ai_overrides_example << "\n"
+         << "ai_overrides_example_size=" << result.ai_overrides_example_size << "\n"
+         << "ai_overrides_example_sha256=" << result.ai_overrides_example_sha256 << "\n"
+         << "download_export=/storage/emulated/0/Download/so2dumper\n"
          << "previous_aliases=" << result.previous_aliases << "\n"
          << "migrated_aliases=" << result.migrated_aliases << "\n"
          << "structural_aliases=" << result.aliases << "\n"
          << "obfuscation_pattern=15-uppercase-A-through-H-with-compiler-wrappers\n"
          << "alias_confidence=exact,inherited,semantic,structural,guess\n"
-         << "semantic_analysis=attributes,arm64-direct-and-indirect-calls,virtual-dispatch,"
-            "string-xrefs,field-access,interprocedural,event-di\n"
+         << "semantic_analysis=attributes,arm64-direct-indirect-and-literal-calls,"
+            "virtual-dispatch,delegate-stores,string-xrefs,field-access,interprocedural,"
+            "event-di,cfg-shape,generic-sharing\n"
          << "confidence_score=0-100-with-evidence\n"
          << "cross_version_matching=exact,fuzzy_unique,fuzzy_graph\n"
          << "structural_fingerprint=sha256-96\n"
@@ -831,12 +908,16 @@ bool dump_protected_metadata(const void *libunity_base,
         LOGW("Cannot consume successful force-redump marker %s", paths.force.c_str());
     }
     remove_file(paths.error);
+    if (!write_export_marker(paths, "generated")) {
+        LOGE("Failed writing MediaStore export marker %s", paths.export_ready.c_str());
+        return fail("export_marker_write_failed", "Failed scheduling Download export");
+    }
     LOGI("so2_dumper wrote verified outputs: metadata=%zu dump=%llu readable=%llu aliases=%u "
-         "xrefs=%u diff=%u graph=%u native=%u",
+         "xrefs=%u diff=%u graph=%u native=%u ai=%u",
          metadata.size(), static_cast<unsigned long long>(result.dump_size),
          static_cast<unsigned long long>(result.readable_dump_size), result.aliases,
          result.semantic_xrefs, result.version_diff_rows, result.event_di_edges,
-         result.native_symbols);
+         result.native_symbols, result.ai_context_records);
     return true;
 }
 

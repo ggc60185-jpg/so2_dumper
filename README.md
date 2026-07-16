@@ -8,56 +8,64 @@
 bash ./gradlew :module:assembleRelease
 ```
 
-Готовый Zygisk модуль появится в `out/so2_dumper-v1.6.0-release.zip`.
+Готовый Zygisk модуль появится в `out/so2_dumper-v1.7.0-release.zip`.
 
-## Использование
+## Запуск
 
-1. Установите `so2_dumper-v1.6.0-release.zip`.
+1. Установите `so2_dumper-v1.7.0-release.zip`.
 2. Запустите Standoff 2.
 
-Модуль создаст следующие файлы:
+Проверенные результаты появятся в `Download/so2dumper` во внутренней памяти:
 
 ```text
-/data/data/com.axlebolt.standoff2/files/global-metadata.dat
-/data/data/com.axlebolt.standoff2/files/so2-dump-info.txt
-/data/data/com.axlebolt.standoff2/files/dump.cs
-/data/data/com.axlebolt.standoff2/files/dump-readable.cs
-/data/data/com.axlebolt.standoff2/files/deobfuscation-map.csv
-/data/data/com.axlebolt.standoff2/files/semantic-xrefs.csv
-/data/data/com.axlebolt.standoff2/files/version-diff.csv
-/data/data/com.axlebolt.standoff2/files/event-di-graph.csv
-/data/data/com.axlebolt.standoff2/files/native-symbols.csv
-/data/data/com.axlebolt.standoff2/files/ida-import.py
-/data/data/com.axlebolt.standoff2/files/ghidra-import.py
+/storage/emulated/0/Download/so2dumper/
 ```
 
-`dump.cs` сохраняет исходные имена metadata. В `dump-readable.cs` обфусцированные
-типы, члены и параметры заменены согласованными псевдонимами.
+## Файлы
 
-`deobfuscation-map.csv` хранит соответствия, уверенность от 0 до 100, список
-подтверждающих признаков и отпечатки структуры и окружения. Это не
-восстановленные исходные имена, а согласованные псевдонимы с указанием причины,
-по которой они выбраны.
+- `global-metadata.dat` — восстановленная Unity metadata v39.
+- `dump.cs` — канонический дамп с исходными именами metadata.
+- `dump-readable.cs` — дамп с согласованными псевдонимами вместо обфусцированных
+  имён.
+- `deobfuscation-map.csv` — псевдонимы, оценка уверенности, доказательства и
+  устойчивые структурные отпечатки.
+- `semantic-xrefs.csv` — вызовы, строки, обращения к полям, state-machine,
+  лямбды и межпроцедурные связи.
+- `event-di-graph.csv` — подписки на события и сигналы, регистрация, разрешение и
+  внедрение зависимостей.
+- `version-diff.csv` — перенос проверенных псевдонимов между дампами по точному и
+  уникальному нечёткому совпадению.
+- `native-symbols.csv`, `ida-import.py`, `ghidra-import.py` — имена методов по RVA
+  и импорт в IDA или Ghidra.
+- `ai-context.jsonl` — нормализованный контекст типов, полей, свойств, событий и
+  методов для анализа нейросетью.
+- `ai-overrides.csv` — редактируемые человеком или нейросетью подтверждённые
+  псевдонимы.
+- `ai-overrides-status.csv` — результат проверки каждой строки overrides.
+- `ai-overrides.example.csv` — пример допустимого формата.
+- `so2-dump-info.txt` — версия, хеши, размеры и статистика результата.
+- `export-status.txt` — подтверждение завершённого экспорта.
+- `so2-dump-error.txt` — причина ошибки, если версия игры не поддерживается или
+  проверка результата не прошла.
 
-`semantic-xrefs.csv` связывает методы с прямыми и виртуальными вызовами, строками,
-чтением и записью полей, state-machine, лямбдами и именами сериализации. Для
-коротких обёрток добавляется ограниченный межпроцедурный анализ.
+`dump-readable.cs` и `deobfuscation-map.csv` содержат не восстановленные исходные
+имена разработчиков, а детерминированные псевдонимы. Для каждого из них сохранены
+уверенность и признаки, на которых основан выбор.
 
-`event-di-graph.csv` содержит связи подписки и отписки от событий и сигналов, а
-также найденные операции регистрации, разрешения и внедрения зависимостей.
+## Работа с нейросетью
 
-`version-diff.csv` сравнивает результат с предыдущим `deobfuscation-map.csv`.
-Псевдонимы переносятся сначала по точному отпечатку, затем по совпадению формы и
-окружения; для нечёткого совпадения сохраняются режим и оценка сходства.
+Передайте нейросети `ai-context.jsonl` и нужные фрагменты `dump-readable.cs`.
+Подтверждённые переименования она может записать в `ai-overrides.csv`:
 
-`native-symbols.csv` содержит уникальные имена для RVA методов. Запустите
-`ida-import.py` в IDA или `ghidra-import.py` в Ghidra и выберите этот CSV, чтобы
-добавить имена в открытую `libunity.so`.
+```csv
+kind,structural_fingerprint,alias,reason
+type,so2:0123456789abcdef01234567,PlayerInventory,confirmed from fields and call graph
+```
 
-Параметры конкретной версии игры, смещения и ожидаемые хеши собраны в профиле.
-Модуль создаёт результат только после точного совпадения профиля `libunity.so`.
+Допустимые значения `kind`: `type`, `field`, `property`, `event`, `method`.
+Отпечаток нужно копировать из `ai-context.jsonl` или `deobfuscation-map.csv`.
+После изменения файла снова запустите игру: модуль проверит все строки, применит
+только однозначные безопасные псевдонимы и обновит `ai-overrides-status.csv`.
 
-Готовый результат используется повторно. Чтобы принудительно пересоздать его,
-создайте файл `so2-force-redump` в этой же папке перед запуском игры. При ошибке
-модуль запишет причину в `so2-dump-error.txt`, сохранив предыдущий проверенный
-результат. Маркер удаляется только после успешного пересоздания.
+Модуль принимает только точный профиль поддерживаемой версии `libunity.so`.
+Неполный или непроверенный результат не публикуется поверх предыдущего дампа.

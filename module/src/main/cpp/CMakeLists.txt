@@ -36,6 +36,7 @@ aux_source_directory(xdl xdl-src)
 add_library(${MODULE_NAME} SHARED
         main.cpp
         hack.cpp
+        media_store.cpp
         sha256.cpp
         standoff2_dump.cpp
         standoff2_metadata.cpp
