@@ -1,0 +1,14 @@
+// Generated at configure time from the maintained Python sources in tools/.
+#ifndef SO2_DUMPER_EMBEDDED_TOOLS_H
+#define SO2_DUMPER_EMBEDDED_TOOLS_H
+
+#include <string_view>
+
+namespace standoff2 {
+
+inline constexpr std::string_view kSo2QueryScript = R"SO2QUERY(@SO2_QUERY_SCRIPT@)SO2QUERY";
+inline constexpr std::string_view kSo2CtlScript = R"SO2CTL(@SO2_CTL_SCRIPT@)SO2CTL";
+
+} // namespace standoff2
+
+#endif // SO2_DUMPER_EMBEDDED_TOOLS_H

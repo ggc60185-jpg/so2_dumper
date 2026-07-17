@@ -50,6 +50,13 @@ struct DumpResult {
     uint32_t ai_context_records = 0;
     uint64_t ai_context_size = 0;
     std::string ai_context_sha256;
+    uint32_t ai_context_index_records = 0;
+    uint64_t ai_context_index_size = 0;
+    std::string ai_context_index_sha256;
+    uint64_t so2_query_size = 0;
+    std::string so2_query_sha256;
+    uint64_t so2_ctl_size = 0;
+    std::string so2_ctl_sha256;
     uint32_t ai_overrides_total = 0;
     uint32_t ai_overrides_applied = 0;
     uint32_t ai_overrides_rejected = 0;

@@ -10,6 +10,15 @@ message("Build type: ${CMAKE_BUILD_TYPE}")
 
 set(CMAKE_CXX_STANDARD 20)
 
+set(SO2_TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../../tools")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${SO2_TOOLS_DIR}/so2-query.py"
+        "${SO2_TOOLS_DIR}/so2ctl.py"
+        "${CMAKE_CURRENT_LIST_DIR}/embedded_tools.h.in")
+file(READ "${SO2_TOOLS_DIR}/so2-query.py" SO2_QUERY_SCRIPT)
+file(READ "${SO2_TOOLS_DIR}/so2ctl.py" SO2_CTL_SCRIPT)
+configure_file(embedded_tools.h.in "${CMAKE_CURRENT_BINARY_DIR}/embedded_tools.h" @ONLY)
+
 set(LINKER_FLAGS "-ffixed-x18 -Wl,--hash-style=both")
 set(C_FLAGS "-Werror=format -fdata-sections -ffunction-sections")
 set(CXX_FLAGS "${CXX_FLAGS} -fno-exceptions -fno-rtti")
@@ -28,6 +37,7 @@ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${LINKER_FLAGS}")
 set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} ${LINKER_FLAGS}")
 
 include_directories(
+        "${CMAKE_CURRENT_BINARY_DIR}"
         xdl/include
 )
 

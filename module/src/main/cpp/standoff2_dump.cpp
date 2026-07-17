@@ -2,6 +2,7 @@
 
 #include "standoff2_dump.h"
 
+#include "embedded_tools.h"
 #include "log.h"
 #include "sha256.h"
 #include "standoff2_profile.h"
@@ -13,10 +14,12 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -418,6 +421,7 @@ struct MethodAnalysis {
     std::vector<std::string> propagated_native_strings;
     std::vector<uint32_t> propagated_fields_read;
     std::vector<uint32_t> propagated_fields_written;
+    std::vector<uint32_t> instruction_offsets;
     uint32_t unresolved_indirect_calls = 0;
     uint32_t instruction_count = 0;
     uint32_t basic_block_count = 0;
@@ -444,7 +448,9 @@ struct InstanceField {
 
 enum class RegisterKind : uint8_t {
     Unknown,
+    IntegerConstant,
     RuntimeAddress,
+    StackPointer,
     ThisOffset,
     ObjectInstance,
     ObjectClass,
@@ -455,6 +461,11 @@ struct RegisterState {
     RegisterKind kind = RegisterKind::Unknown;
     int64_t value = 0;
     uint32_t type_index = std::numeric_limits<uint32_t>::max();
+};
+
+struct Arm64State {
+    std::array<RegisterState, 32> registers{};
+    std::map<int64_t, RegisterState> stack_slots;
 };
 
 struct PreviousAlias {
@@ -853,6 +864,9 @@ public:
                   const std::string &ida_import_path,
                   const std::string &ghidra_import_path,
                   const std::string &ai_context_path,
+                  const std::string &ai_context_index_path,
+                  const std::string &so2_query_path,
+                  const std::string &so2_ctl_path,
                   const std::string &ai_overrides_status_path,
                   const std::string &ai_overrides_example_path,
                   DumpResult &result) {
@@ -871,6 +885,9 @@ public:
         const std::string temporary_ida_import_path = ida_import_path + ".tmp";
         const std::string temporary_ghidra_import_path = ghidra_import_path + ".tmp";
         const std::string temporary_ai_context_path = ai_context_path + ".tmp";
+        const std::string temporary_ai_context_index_path = ai_context_index_path + ".tmp";
+        const std::string temporary_so2_query_path = so2_query_path + ".tmp";
+        const std::string temporary_so2_ctl_path = so2_ctl_path + ".tmp";
         const std::string temporary_ai_overrides_status_path =
                 ai_overrides_status_path + ".tmp";
         const std::string temporary_ai_overrides_example_path =
@@ -881,6 +898,9 @@ public:
             std::remove(temporary_ida_import_path.c_str());
             std::remove(temporary_ghidra_import_path.c_str());
             std::remove(temporary_ai_context_path.c_str());
+            std::remove(temporary_ai_context_index_path.c_str());
+            std::remove(temporary_so2_query_path.c_str());
+            std::remove(temporary_so2_ctl_path.c_str());
             std::remove(temporary_ai_overrides_status_path.c_str());
             std::remove(temporary_ai_overrides_example_path.c_str());
         };
@@ -930,6 +950,12 @@ public:
             !write_disassembler_imports(temporary_ida_import_path,
                                         temporary_ghidra_import_path, result) ||
             !write_ai_context(temporary_ai_context_path, result) ||
+            !write_ai_context_index(temporary_ai_context_path,
+                                    temporary_ai_context_index_path, result) ||
+            !write_text_artifact(temporary_so2_query_path, kSo2QueryScript,
+                                 result.so2_query_size, result.so2_query_sha256) ||
+            !write_text_artifact(temporary_so2_ctl_path, kSo2CtlScript,
+                                 result.so2_ctl_size, result.so2_ctl_sha256) ||
             !write_ai_override_status(temporary_ai_overrides_status_path, result) ||
             !write_text_artifact(
                     temporary_ai_overrides_example_path,
@@ -993,7 +1019,11 @@ public:
             result.ida_import_size == 0 || result.ida_import_sha256.empty() ||
             result.ghidra_import_size == 0 || result.ghidra_import_sha256.empty() ||
             result.ai_context_records == 0 || result.ai_context_size == 0 ||
-            result.ai_context_sha256.empty() || result.ai_overrides_status_size == 0 ||
+            result.ai_context_sha256.empty() || result.ai_context_index_records !=
+                    result.ai_context_records || result.ai_context_index_size == 0 ||
+            result.ai_context_index_sha256.empty() || result.so2_query_size == 0 ||
+            result.so2_query_sha256.empty() || result.so2_ctl_size == 0 ||
+            result.so2_ctl_sha256.empty() || result.ai_overrides_status_size == 0 ||
             result.ai_overrides_status_sha256.empty() ||
             result.ai_overrides_example_size == 0 ||
             result.ai_overrides_example_sha256.empty()) {
@@ -1022,6 +1052,10 @@ public:
             std::rename(temporary_ida_import_path.c_str(), ida_import_path.c_str()) != 0 ||
             std::rename(temporary_ghidra_import_path.c_str(), ghidra_import_path.c_str()) != 0 ||
             std::rename(temporary_ai_context_path.c_str(), ai_context_path.c_str()) != 0 ||
+            std::rename(temporary_ai_context_index_path.c_str(),
+                        ai_context_index_path.c_str()) != 0 ||
+            std::rename(temporary_so2_query_path.c_str(), so2_query_path.c_str()) != 0 ||
+            std::rename(temporary_so2_ctl_path.c_str(), so2_ctl_path.c_str()) != 0 ||
             std::rename(temporary_ai_overrides_status_path.c_str(),
                         ai_overrides_status_path.c_str()) != 0 ||
             std::rename(temporary_ai_overrides_example_path.c_str(),
@@ -1070,8 +1104,8 @@ public:
              result.semantic_xrefs, result.version_diff_rows);
         LOGI("Generated event-di-graph.csv: %u rows; native-symbols.csv: %u rows",
              result.event_di_edges, result.native_symbols);
-        LOGI("Generated ai-context.jsonl: %u records; AI overrides=%u/%u applied",
-             result.ai_context_records, result.ai_overrides_applied,
+        LOGI("Generated AI context/index: %u records; AI overrides=%u/%u applied",
+             result.ai_context_index_records, result.ai_overrides_applied,
              result.ai_overrides_total);
         return true;
     }
@@ -1114,7 +1148,7 @@ private:
     static constexpr uint16_t kGenericDefaultConstructor = 0x0010;
 
     bool write_contents(std::ostream &output, OutputMode mode) {
-        output << "// so2_dumper v1.7.0\n"
+        output << "// so2_dumper v1.8.0\n"
                << "// Address mode: ELF-relative (ASLR-independent)\n";
         if (mode == OutputMode::Readable) {
             output << "// Readable aliases are inferred; original names remain in dump.cs\n";
@@ -3403,6 +3437,105 @@ private:
         return -1;
     }
 
+    static bool register_state_equal(const RegisterState &left,
+                                     const RegisterState &right) {
+        return left.kind == right.kind && left.value == right.value &&
+               left.type_index == right.type_index;
+    }
+
+    static bool merge_arm64_state(Arm64State &destination,
+                                  const Arm64State &source) {
+        bool changed = false;
+        for (size_t index = 0; index < destination.registers.size(); ++index) {
+            RegisterState &current = destination.registers[index];
+            if (!register_state_equal(current, source.registers[index]) &&
+                current.kind != RegisterKind::Unknown) {
+                current = {};
+                changed = true;
+            }
+        }
+        for (auto iterator = destination.stack_slots.begin();
+             iterator != destination.stack_slots.end();) {
+            const auto incoming = source.stack_slots.find(iterator->first);
+            if (incoming == source.stack_slots.end() ||
+                !register_state_equal(iterator->second, incoming->second)) {
+                iterator = destination.stack_slots.erase(iterator);
+                changed = true;
+            } else {
+                ++iterator;
+            }
+        }
+        return changed;
+    }
+
+    RegisterState object_state_for_runtime_type(int32_t runtime_type) const {
+        if (runtime_type < 0 ||
+            static_cast<uint32_t>(runtime_type) >= definition_by_runtime_type_.size()) {
+            return {};
+        }
+        const int32_t definition_index =
+                definition_by_runtime_type_[static_cast<uint32_t>(runtime_type)];
+        if (definition_index < 0 ||
+            static_cast<uint32_t>(definition_index) >= profile_.counts.type_definitions) {
+            return {};
+        }
+        TypeDefinition definition{};
+        if (!read_type_definition(static_cast<uint32_t>(definition_index), definition) ||
+            definition.is_value_type()) {
+            return {};
+        }
+        return {RegisterKind::ObjectInstance, 0,
+                static_cast<uint32_t>(definition_index)};
+    }
+
+    RegisterState return_state_for_methods(const std::vector<uint32_t> &methods) const {
+        RegisterState result{};
+        bool found = false;
+        for (const uint32_t method_index : methods) {
+            MethodDefinition method{};
+            if (method_index >= profile_.counts.methods ||
+                !read_method(method_index, method)) {
+                return {};
+            }
+            const RegisterState candidate = object_state_for_runtime_type(method.return_type);
+            if (candidate.kind == RegisterKind::Unknown) return {};
+            if (!found) {
+                result = candidate;
+                found = true;
+            } else if (!register_state_equal(result, candidate)) {
+                return {};
+            }
+        }
+        return found ? result : RegisterState{};
+    }
+
+    void initialize_argument_registers(const MethodDefinition &method,
+                                       Arm64State &state) const {
+        state.registers[31] = {RegisterKind::StackPointer, 0};
+        uint32_t argument_register = 0;
+        if ((method.flags & kStatic) == 0) {
+            state.registers[0] = {
+                    RegisterKind::ThisOffset,
+                    0,
+                    method.declaring_type,
+            };
+            argument_register = 1;
+        }
+        for (uint32_t local = 0;
+             local < method.parameter_count && argument_register < 8;
+             ++local, ++argument_register) {
+            ParameterDefinition parameter{};
+            if (!read_parameter(static_cast<int64_t>(method.parameter_start) + local,
+                                parameter)) {
+                continue;
+            }
+            const RegisterState object = object_state_for_runtime_type(parameter.type_index);
+            if (object.kind != RegisterKind::Unknown) {
+                state.registers[argument_register] = object;
+            }
+        }
+    }
+
     void append_register_methods(const RegisterState &state,
                                  std::vector<uint32_t> &methods) const {
         if (state.kind != RegisterKind::RuntimeAddress || state.value < 0 ||
@@ -3429,14 +3562,31 @@ private:
     void handle_memory_access(uint32_t owner_type, const RegisterState &base_register,
                               int64_t offset, bool load, uint32_t destination,
                               size_t size, bool simd, std::array<RegisterState, 32> &registers,
+                              std::map<int64_t, RegisterState> &stack_slots,
                               MethodAnalysis &analysis) {
-        if (!load && !simd && size == sizeof(uint64_t) && destination < registers.size()) {
+        if (!load && !simd && size == sizeof(uint64_t) && destination < 31) {
             append_register_methods(registers[destination], analysis.callback_targets);
+        }
+        if (base_register.kind == RegisterKind::StackPointer) {
+            const int64_t stack_offset = base_register.value + offset;
+            if (load && !simd && size == sizeof(uint64_t) && destination < 31) {
+                const auto saved = stack_slots.find(stack_offset);
+                registers[destination] = saved != stack_slots.end()
+                                         ? saved->second : RegisterState{};
+            } else if (!load && !simd && size == sizeof(uint64_t)) {
+                if (destination < 31 &&
+                    registers[destination].kind != RegisterKind::Unknown) {
+                    stack_slots[stack_offset] = registers[destination];
+                } else {
+                    stack_slots.erase(stack_offset);
+                }
+            }
+            return;
         }
         if ((base_register.kind == RegisterKind::ThisOffset ||
              base_register.kind == RegisterKind::ObjectInstance) &&
             load && !simd && size == sizeof(uint64_t) && offset == 0 &&
-            base_register.value == 0 && destination < registers.size()) {
+            base_register.value == 0 && destination < 31) {
             const uint32_t object_type =
                     base_register.type_index < profile_.counts.type_definitions
                     ? base_register.type_index : owner_type;
@@ -3444,7 +3594,7 @@ private:
             return;
         }
         if (base_register.kind == RegisterKind::ObjectClass && load && !simd &&
-            size == sizeof(uint64_t) && offset >= 0 && destination < registers.size()) {
+            size == sizeof(uint64_t) && offset >= 0 && destination < 31) {
             registers[destination] = {
                     RegisterKind::VirtualMethod,
                     base_register.value + offset,
@@ -3466,7 +3616,7 @@ private:
                     (load ? analysis.fields_read : analysis.fields_written)
                             .push_back(static_cast<uint32_t>(field));
                     if (load && !simd && size == sizeof(uint64_t) &&
-                        destination < registers.size()) {
+                        destination < 31) {
                         FieldDefinition definition{};
                         if (read_field(field, definition) && definition.type_index >= 0 &&
                             static_cast<uint32_t>(definition.type_index) <
@@ -3485,13 +3635,13 @@ private:
                     }
                 }
             }
-            if (load && !simd && destination < registers.size()) {
+            if (load && !simd && destination < 31) {
                 registers[destination] = {};
             }
             return;
         }
         if (base_register.kind != RegisterKind::RuntimeAddress) {
-            if (load && !simd && destination < registers.size()) {
+            if (load && !simd && destination < 31) {
                 registers[destination] = {};
             }
             return;
@@ -3499,7 +3649,7 @@ private:
         const int64_t address_value = base_register.value + offset;
         if (address_value < 0 ||
             static_cast<uint64_t>(address_value) >= profile_.runtime_image_span) {
-            if (load && !simd && destination < registers.size()) registers[destination] = {};
+            if (load && !simd && destination < 31) registers[destination] = {};
             return;
         }
         const uintptr_t rva = static_cast<uintptr_t>(address_value);
@@ -3522,254 +3672,395 @@ private:
                 }
             }
         }
-        if (load && !simd && destination < registers.size()) {
+        if (load && !simd && destination < 31) {
             registers[destination] = {};
         }
     }
 
     void analyze_method_arm64(uint32_t method_index, uintptr_t pointer, uintptr_t end,
                               const MethodDefinition &method, MethodAnalysis &analysis) {
-        if (!pointer || pointer < base_ + profile_.text_start_rva || pointer >= base_ + profile_.text_end_rva ||
-            end <= pointer) {
+        if (!pointer || pointer < base_ + profile_.text_start_rva ||
+            pointer >= base_ + profile_.text_end_rva || end <= pointer) {
             return;
         }
-        std::array<RegisterState, 32> registers{};
-        std::set<uint32_t> basic_block_offsets{0};
+        const uint32_t byte_count = static_cast<uint32_t>(end - pointer);
         const uint32_t owner_type = method.declaring_type;
-        if ((method.flags & kStatic) == 0) {
-            registers[0] = {RegisterKind::ThisOffset, 0, owner_type};
-        }
-        for (uintptr_t pc = pointer; pc + sizeof(uint32_t) <= end; pc += sizeof(uint32_t)) {
-            if (!address_valid(pc, sizeof(uint32_t))) {
-                break;
-            }
-            const uint32_t instruction = read_value<uint32_t>(
-                    reinterpret_cast<const void *>(pc));
-            const uintptr_t pc_rva = pc - base_;
-            ++analysis.instruction_count;
+        std::unordered_map<uint32_t, Arm64State> incoming;
+        std::deque<uint32_t> worklist;
+        std::unordered_set<uint32_t> queued;
+        std::set<uint32_t> visited_instructions;
+        std::set<uint32_t> branch_sites;
+        std::set<uint32_t> conditional_branch_sites;
+        std::set<uint32_t> unresolved_sites;
+        std::set<uint32_t> resolved_indirect_sites;
+        std::set<uint32_t> resolved_virtual_sites;
 
-            const auto record_block_target = [&](int64_t displacement) {
-                const int64_t target = static_cast<int64_t>(pc) + displacement;
-                if (target >= static_cast<int64_t>(pointer) &&
-                    target < static_cast<int64_t>(end) && ((target - pointer) & 3) == 0) {
-                    basic_block_offsets.insert(static_cast<uint32_t>(target - pointer));
-                }
-            };
+        Arm64State initial{};
+        initialize_argument_registers(method, initial);
+        incoming.emplace(0, initial);
+        worklist.push_back(0);
+        queued.insert(0);
 
-            if ((instruction & 0x7C000000U) == 0x14000000U &&
-                (instruction & 0xFC000000U) != 0x94000000U) {
-                ++analysis.branch_count;
-                const int64_t displacement =
-                        sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
-                record_block_target(displacement);
-            } else if ((instruction & 0xFF000010U) == 0x54000000U) {
-                ++analysis.branch_count;
-                ++analysis.conditional_branch_count;
-                record_block_target(sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
-                if (pc + 4 < end) basic_block_offsets.insert(static_cast<uint32_t>(pc + 4 - pointer));
-            } else if ((instruction & 0x7E000000U) == 0x34000000U) {
-                ++analysis.branch_count;
-                ++analysis.conditional_branch_count;
-                record_block_target(sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
-                if (pc + 4 < end) basic_block_offsets.insert(static_cast<uint32_t>(pc + 4 - pointer));
-            } else if ((instruction & 0x7E000000U) == 0x36000000U) {
-                ++analysis.branch_count;
-                ++analysis.conditional_branch_count;
-                record_block_target(sign_extend((instruction >> 5U) & 0x3FFFU, 14) << 2U);
-                if (pc + 4 < end) basic_block_offsets.insert(static_cast<uint32_t>(pc + 4 - pointer));
+        const auto valid_offset = [byte_count](int64_t offset) {
+            return offset >= 0 && static_cast<uint64_t>(offset) + sizeof(uint32_t) <= byte_count &&
+                   (offset & 3) == 0;
+        };
+        const auto enqueue = [&](uint32_t offset, const Arm64State &state) {
+            if (!valid_offset(offset)) return;
+            const auto [iterator, inserted] = incoming.emplace(offset, state);
+            const bool changed = !inserted && merge_arm64_state(iterator->second, state);
+            if ((inserted || changed) && queued.insert(offset).second) {
+                worklist.push_back(offset);
             }
+        };
+        const auto clear_call_clobbered = [](Arm64State &state) {
+            for (uint32_t reg = 0; reg <= 18; ++reg) state.registers[reg] = {};
+        };
 
-            if ((instruction & 0xFC000000U) == 0x94000000U) {
-                const int64_t displacement =
-                        sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
-                const uintptr_t target = static_cast<uintptr_t>(
-                        static_cast<int64_t>(pc) + displacement);
-                const auto found = methods_by_pointer_.find(target);
-                if (found != methods_by_pointer_.end()) {
-                    analysis.calls.insert(analysis.calls.end(), found->second.begin(),
-                                          found->second.end());
+        const size_t maximum_block_passes =
+                std::max<size_t>(64, static_cast<size_t>(byte_count / 4U) * 8U);
+        size_t block_passes = 0;
+        while (!worklist.empty() && block_passes++ < maximum_block_passes) {
+            const uint32_t block_start = worklist.front();
+            worklist.pop_front();
+            queued.erase(block_start);
+            Arm64State state = incoming[block_start];
+
+            for (uint32_t offset = block_start; valid_offset(offset); offset += 4U) {
+                if (offset != block_start && incoming.find(offset) != incoming.end()) {
+                    enqueue(offset, state);
+                    break;
                 }
-                capture_callback_arguments(registers, analysis.callback_targets);
-                for (uint32_t reg = 0; reg <= 18; ++reg) registers[reg] = {};
-                continue;
-            }
-            if ((instruction & 0xFFFFFC1FU) == 0xD63F0000U ||
-                (instruction & 0xFFFFFC1FU) == 0xD61F0000U) {
-                const uint32_t source = (instruction >> 5U) & 31U;
-                const RegisterState target = registers[source];
-                const size_t previous_count = analysis.calls.size();
-                append_register_methods(target, analysis.calls);
-                if (analysis.calls.size() != previous_count) {
-                    analysis.indirect_calls.insert(
-                            analysis.indirect_calls.end(),
-                            analysis.calls.begin() + static_cast<std::ptrdiff_t>(previous_count),
-                            analysis.calls.end());
-                } else if (target.kind == RegisterKind::VirtualMethod &&
-                           target.type_index < profile_.counts.type_definitions &&
-                           target.value >= 0 &&
-                           static_cast<uint64_t>(target.value) <=
-                                   std::numeric_limits<uint32_t>::max()) {
-                    analysis.virtual_dispatches.push_back({
-                            target.type_index,
-                            static_cast<uint32_t>(target.value),
-                    });
-                } else if ((instruction & 0xFFFFFC1FU) == 0xD63F0000U) {
-                    ++analysis.unresolved_indirect_calls;
+                const uintptr_t pc = pointer + offset;
+                if (!address_valid(pc, sizeof(uint32_t))) break;
+                const uint32_t instruction = read_value<uint32_t>(
+                        reinterpret_cast<const void *>(pc));
+                const uintptr_t pc_rva = pc - base_;
+                visited_instructions.insert(offset);
+
+                if ((instruction & 0xFC000000U) == 0x94000000U) {
+                    const int64_t displacement =
+                            sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
+                    const uintptr_t target = static_cast<uintptr_t>(
+                            static_cast<int64_t>(pc) + displacement);
+                    const auto found = methods_by_pointer_.find(target);
+                    RegisterState returned{};
+                    if (found != methods_by_pointer_.end()) {
+                        analysis.calls.insert(analysis.calls.end(), found->second.begin(),
+                                              found->second.end());
+                        returned = return_state_for_methods(found->second);
+                    }
+                    capture_callback_arguments(state.registers, analysis.callback_targets);
+                    clear_call_clobbered(state);
+                    if (returned.kind != RegisterKind::Unknown) state.registers[0] = returned;
+                    continue;
                 }
-                capture_callback_arguments(registers, analysis.callback_targets, source);
-                registers.fill({});
-                continue;
-            }
-            if ((instruction & 0x9F000000U) == 0x90000000U) {
-                const uint64_t encoded =
-                        (((instruction >> 5U) & 0x7FFFFU) << 2U) |
-                        ((instruction >> 29U) & 3U);
-                const int64_t target = static_cast<int64_t>(pc_rva & ~uintptr_t{0xFFF}) +
-                                       (sign_extend(encoded, 21) << 12U);
-                registers[instruction & 31U] = {RegisterKind::RuntimeAddress, target};
-                continue;
-            }
-            if ((instruction & 0x3B000000U) == 0x18000000U &&
-                (instruction & (1U << 26U)) == 0 &&
-                ((instruction >> 30U) & 3U) == 1U) {
-                const int64_t target = static_cast<int64_t>(pc_rva) +
-                                       (sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
-                const uint32_t destination = instruction & 31U;
-                const RegisterState literal{RegisterKind::RuntimeAddress, target};
-                handle_memory_access(owner_type, literal, 0, true, destination,
-                                     sizeof(uint64_t), false, registers, analysis);
-                continue;
-            }
-            if ((instruction & 0x9F000000U) == 0x10000000U) {
-                const uint64_t encoded =
-                        (((instruction >> 5U) & 0x7FFFFU) << 2U) |
-                        ((instruction >> 29U) & 3U);
-                const int64_t target = static_cast<int64_t>(pc_rva) +
-                                       sign_extend(encoded, 21);
-                registers[instruction & 31U] = {RegisterKind::RuntimeAddress, target};
-                const std::string native = target >= 0
-                                           ? native_string_at_rva(static_cast<uintptr_t>(target))
-                                           : std::string();
-                if (!native.empty()) analysis.native_strings.push_back(native);
-                append_register_methods(registers[instruction & 31U],
-                                        analysis.callback_targets);
-                continue;
-            }
-            if ((instruction & 0x1F000000U) == 0x11000000U) {
-                const uint32_t destination = instruction & 31U;
-                const uint32_t source = (instruction >> 5U) & 31U;
-                int64_t immediate = (instruction >> 10U) & 0xFFFU;
-                if ((instruction & (1U << 22U)) != 0) immediate <<= 12U;
-                if ((instruction & (1U << 30U)) != 0) immediate = -immediate;
-                registers[destination] = registers[source];
-                if (registers[destination].kind != RegisterKind::Unknown) {
-                    registers[destination].value += immediate;
-                    if (registers[destination].kind == RegisterKind::RuntimeAddress &&
-                        registers[destination].value >= 0) {
-                        const std::string native = native_string_at_rva(
-                                static_cast<uintptr_t>(registers[destination].value));
+
+                const uint32_t branch_register_kind = instruction & 0xFFFFFC1FU;
+                if (branch_register_kind == 0xD63F0000U ||
+                    branch_register_kind == 0xD61F0000U) {
+                    const bool linked = branch_register_kind == 0xD63F0000U;
+                    const uint32_t source = (instruction >> 5U) & 31U;
+                    const RegisterState target = source < 31 ? state.registers[source]
+                                                             : RegisterState{};
+                    std::vector<uint32_t> resolved;
+                    append_register_methods(target, resolved);
+                    RegisterState returned{};
+                    if (!resolved.empty()) {
+                        analysis.calls.insert(analysis.calls.end(), resolved.begin(),
+                                              resolved.end());
+                        analysis.indirect_calls.insert(analysis.indirect_calls.end(),
+                                                       resolved.begin(), resolved.end());
+                        resolved_indirect_sites.insert(offset);
+                        returned = return_state_for_methods(resolved);
+                    } else if (target.kind == RegisterKind::VirtualMethod &&
+                               target.type_index < profile_.counts.type_definitions &&
+                               target.value >= 0 &&
+                               static_cast<uint64_t>(target.value) <=
+                                       std::numeric_limits<uint32_t>::max()) {
+                        analysis.virtual_dispatches.push_back({
+                                target.type_index,
+                                static_cast<uint32_t>(target.value),
+                        });
+                        if (target.value >= profile_.vtable_offset &&
+                            profile_.virtual_invoke_stride != 0 &&
+                            (target.value - profile_.vtable_offset) %
+                                    profile_.virtual_invoke_stride == 0) {
+                            const uint32_t slot = static_cast<uint32_t>(
+                                    (target.value - profile_.vtable_offset) /
+                                    profile_.virtual_invoke_stride);
+                            const int32_t virtual_target = vtable_method(target.type_index, slot);
+                            if (virtual_target >= 0) {
+                                resolved_virtual_sites.insert(offset);
+                                returned = return_state_for_methods(
+                                        {static_cast<uint32_t>(virtual_target)});
+                            }
+                        }
+                    } else if (linked) {
+                        unresolved_sites.insert(offset);
+                    }
+                    capture_callback_arguments(state.registers, analysis.callback_targets,
+                                               source);
+                    if (!linked) break;
+                    clear_call_clobbered(state);
+                    if (returned.kind != RegisterKind::Unknown) state.registers[0] = returned;
+                    continue;
+                }
+
+                if ((instruction & 0x9F000000U) == 0x90000000U) {
+                    const uint64_t encoded =
+                            (((instruction >> 5U) & 0x7FFFFU) << 2U) |
+                            ((instruction >> 29U) & 3U);
+                    const int64_t target =
+                            static_cast<int64_t>(pc_rva & ~uintptr_t{0xFFF}) +
+                            (sign_extend(encoded, 21) << 12U);
+                    const uint32_t destination = instruction & 31U;
+                    if (destination < 31) {
+                        state.registers[destination] = {RegisterKind::RuntimeAddress, target};
+                    }
+                    continue;
+                }
+                if ((instruction & 0x3B000000U) == 0x18000000U &&
+                    (instruction & (1U << 26U)) == 0 &&
+                    ((instruction >> 30U) & 3U) == 1U) {
+                    const int64_t target = static_cast<int64_t>(pc_rva) +
+                            (sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U);
+                    const uint32_t destination = instruction & 31U;
+                    const RegisterState literal{RegisterKind::RuntimeAddress, target};
+                    handle_memory_access(owner_type, literal, 0, true, destination,
+                                         sizeof(uint64_t), false, state.registers,
+                                         state.stack_slots, analysis);
+                    continue;
+                }
+                if ((instruction & 0x9F000000U) == 0x10000000U) {
+                    const uint64_t encoded =
+                            (((instruction >> 5U) & 0x7FFFFU) << 2U) |
+                            ((instruction >> 29U) & 3U);
+                    const int64_t target = static_cast<int64_t>(pc_rva) +
+                                           sign_extend(encoded, 21);
+                    const uint32_t destination = instruction & 31U;
+                    if (destination < 31) {
+                        state.registers[destination] = {RegisterKind::RuntimeAddress, target};
+                        const std::string native = target >= 0
+                                                   ? native_string_at_rva(
+                                                           static_cast<uintptr_t>(target))
+                                                   : std::string();
                         if (!native.empty()) analysis.native_strings.push_back(native);
-                        append_register_methods(registers[destination],
+                        append_register_methods(state.registers[destination],
                                                 analysis.callback_targets);
                     }
+                    continue;
                 }
-                continue;
-            }
-            if ((instruction & 0x7FE0FFE0U) == 0x2A0003E0U) {
-                registers[instruction & 31U] = registers[(instruction >> 16U) & 31U];
-                continue;
-            }
+                if ((instruction & 0x1F000000U) == 0x11000000U) {
+                    const uint32_t destination = instruction & 31U;
+                    const uint32_t source = (instruction >> 5U) & 31U;
+                    int64_t immediate = (instruction >> 10U) & 0xFFFU;
+                    if ((instruction & (1U << 22U)) != 0) immediate <<= 12U;
+                    if ((instruction & (1U << 30U)) != 0) immediate = -immediate;
+                    state.registers[destination] = state.registers[source];
+                    if (state.registers[destination].kind != RegisterKind::Unknown) {
+                        state.registers[destination].value += immediate;
+                        if (state.registers[destination].kind == RegisterKind::RuntimeAddress &&
+                            state.registers[destination].value >= 0) {
+                            const std::string native = native_string_at_rva(
+                                    static_cast<uintptr_t>(state.registers[destination].value));
+                            if (!native.empty()) analysis.native_strings.push_back(native);
+                            append_register_methods(state.registers[destination],
+                                                    analysis.callback_targets);
+                        }
+                    }
+                    continue;
+                }
+                if ((instruction & 0x7F800000U) == 0x12800000U ||
+                    (instruction & 0x7F800000U) == 0x52800000U ||
+                    (instruction & 0x7F800000U) == 0x72800000U) {
+                    const uint32_t destination = instruction & 31U;
+                    if (destination >= 31) continue;
+                    const uint32_t shift = ((instruction >> 21U) & 3U) * 16U;
+                    const uint64_t immediate =
+                            static_cast<uint64_t>((instruction >> 5U) & 0xFFFFU) << shift;
+                    const uint32_t opcode = instruction & 0x7F800000U;
+                    if (opcode == 0x52800000U) {
+                        state.registers[destination] = {
+                                RegisterKind::IntegerConstant,
+                                static_cast<int64_t>(immediate),
+                        };
+                    } else if (opcode == 0x12800000U) {
+                        uint64_t value = ~immediate;
+                        if ((instruction & (1U << 31U)) == 0) value &= 0xFFFFFFFFU;
+                        state.registers[destination] = {
+                                RegisterKind::IntegerConstant,
+                                static_cast<int64_t>(value),
+                        };
+                    } else if (state.registers[destination].kind ==
+                               RegisterKind::IntegerConstant) {
+                        const uint64_t mask = ~(uint64_t{0xFFFF} << shift);
+                        const uint64_t value =
+                                (static_cast<uint64_t>(state.registers[destination].value) & mask) |
+                                immediate;
+                        state.registers[destination].value = static_cast<int64_t>(value);
+                    } else {
+                        state.registers[destination] = {};
+                    }
+                    continue;
+                }
+                if ((instruction & 0x7FE0FFE0U) == 0x2A0003E0U) {
+                    const uint32_t destination = instruction & 31U;
+                    const uint32_t source = (instruction >> 16U) & 31U;
+                    if (destination < 31) {
+                        state.registers[destination] = source < 31
+                                                       ? state.registers[source]
+                                                       : RegisterState{};
+                    }
+                    continue;
+                }
 
-            if ((instruction & 0x3B000000U) == 0x39000000U) {
-                const uint32_t size_shift = instruction >> 30U;
-                const size_t size = size_t{1} << size_shift;
-                const bool load = ((instruction >> 22U) & 3U) != 0;
-                const bool simd = (instruction & (1U << 26U)) != 0;
-                const uint32_t target = instruction & 31U;
-                const uint32_t base_register = (instruction >> 5U) & 31U;
-                const int64_t offset = static_cast<int64_t>((instruction >> 10U) & 0xFFFU) *
-                                       static_cast<int64_t>(size);
-                handle_memory_access(owner_type, registers[base_register], offset, load, target,
-                                     size, simd, registers, analysis);
-                continue;
-            }
-            if ((instruction & 0x3B200000U) == 0x38000000U) {
-                const uint32_t size_shift = instruction >> 30U;
-                const size_t size = size_t{1} << size_shift;
-                const bool load = ((instruction >> 22U) & 3U) != 0;
-                const bool simd = (instruction & (1U << 26U)) != 0;
-                const uint32_t target = instruction & 31U;
-                const uint32_t base_register = (instruction >> 5U) & 31U;
-                const uint32_t mode = (instruction >> 10U) & 3U;
-                const int64_t immediate = sign_extend((instruction >> 12U) & 0x1FFU, 9);
-                RegisterState effective = registers[base_register];
-                if (mode == 3 && effective.kind != RegisterKind::Unknown) {
-                    effective.value += immediate;
-                    registers[base_register] = effective;
+                if ((instruction & 0x3B000000U) == 0x39000000U) {
+                    const uint32_t size_shift = instruction >> 30U;
+                    const size_t size = size_t{1} << size_shift;
+                    const bool load = ((instruction >> 22U) & 3U) != 0;
+                    const bool simd = (instruction & (1U << 26U)) != 0;
+                    const uint32_t target = instruction & 31U;
+                    const uint32_t base_register = (instruction >> 5U) & 31U;
+                    const int64_t memory_offset =
+                            static_cast<int64_t>((instruction >> 10U) & 0xFFFU) *
+                            static_cast<int64_t>(size);
+                    handle_memory_access(owner_type, state.registers[base_register],
+                                         memory_offset, load, target, size, simd,
+                                         state.registers, state.stack_slots, analysis);
+                    continue;
                 }
-                const int64_t offset = mode == 3 || mode == 1 ? 0 : immediate;
-                handle_memory_access(owner_type, effective, offset, load, target, size, simd,
-                                     registers, analysis);
-                if (mode == 1 && registers[base_register].kind != RegisterKind::Unknown) {
-                    registers[base_register].value += immediate;
+                if ((instruction & 0x3B200C00U) == 0x38200800U) {
+                    const uint32_t size_shift = instruction >> 30U;
+                    const size_t size = size_t{1} << size_shift;
+                    const bool load = ((instruction >> 22U) & 3U) != 0;
+                    const bool simd = (instruction & (1U << 26U)) != 0;
+                    const uint32_t target = instruction & 31U;
+                    const uint32_t base_register = (instruction >> 5U) & 31U;
+                    const uint32_t offset_register = (instruction >> 16U) & 31U;
+                    int64_t memory_offset = 0;
+                    if (offset_register >= 31 ||
+                        state.registers[offset_register].kind !=
+                                RegisterKind::IntegerConstant) {
+                        if (load && target < 31) state.registers[target] = {};
+                        continue;
+                    }
+                    memory_offset = state.registers[offset_register].value;
+                    if ((instruction & (1U << 12U)) != 0) {
+                        memory_offset *= static_cast<int64_t>(size);
+                    }
+                    handle_memory_access(owner_type, state.registers[base_register],
+                                         memory_offset, load, target, size, simd,
+                                         state.registers, state.stack_slots, analysis);
+                    continue;
                 }
-                continue;
-            }
-            if ((instruction & 0x3A000000U) == 0x28000000U) {
-                const bool load = (instruction & (1U << 22U)) != 0;
-                const bool simd = (instruction & (1U << 26U)) != 0;
-                const uint32_t first = instruction & 31U;
-                const uint32_t second = (instruction >> 10U) & 31U;
-                const uint32_t base_register = (instruction >> 5U) & 31U;
-                const size_t size = ((instruction >> 30U) & 3U) == 2U ? 8U : 4U;
-                const int64_t immediate =
-                        sign_extend((instruction >> 15U) & 0x7FU, 7) *
-                        static_cast<int64_t>(size);
-                const uint32_t mode = (instruction >> 23U) & 3U;
-                RegisterState effective = registers[base_register];
-                if (mode == 3 && effective.kind != RegisterKind::Unknown) {
-                    effective.value += immediate;
-                    registers[base_register] = effective;
+                if ((instruction & 0x3B200000U) == 0x38000000U) {
+                    const uint32_t size_shift = instruction >> 30U;
+                    const size_t size = size_t{1} << size_shift;
+                    const bool load = ((instruction >> 22U) & 3U) != 0;
+                    const bool simd = (instruction & (1U << 26U)) != 0;
+                    const uint32_t target = instruction & 31U;
+                    const uint32_t base_register = (instruction >> 5U) & 31U;
+                    const uint32_t mode = (instruction >> 10U) & 3U;
+                    const int64_t immediate = sign_extend((instruction >> 12U) & 0x1FFU, 9);
+                    RegisterState effective = state.registers[base_register];
+                    if (mode == 3 && effective.kind != RegisterKind::Unknown) {
+                        effective.value += immediate;
+                        state.registers[base_register] = effective;
+                    }
+                    const int64_t memory_offset = mode == 3 || mode == 1 ? 0 : immediate;
+                    handle_memory_access(owner_type, effective, memory_offset, load, target,
+                                         size, simd, state.registers, state.stack_slots,
+                                         analysis);
+                    if (mode == 1 &&
+                        state.registers[base_register].kind != RegisterKind::Unknown) {
+                        state.registers[base_register].value += immediate;
+                    }
+                    continue;
                 }
-                const int64_t offset = mode == 3 || mode == 1 ? 0 : immediate;
-                handle_memory_access(owner_type, effective, offset, load, first, size, simd,
-                                     registers, analysis);
-                handle_memory_access(owner_type, effective, offset + static_cast<int64_t>(size),
-                                     load, second, size, simd, registers, analysis);
-                if (mode == 1 && registers[base_register].kind != RegisterKind::Unknown) {
-                    registers[base_register].value += immediate;
+                if ((instruction & 0x3A000000U) == 0x28000000U) {
+                    const bool load = (instruction & (1U << 22U)) != 0;
+                    const bool simd = (instruction & (1U << 26U)) != 0;
+                    const uint32_t first = instruction & 31U;
+                    const uint32_t second = (instruction >> 10U) & 31U;
+                    const uint32_t base_register = (instruction >> 5U) & 31U;
+                    const size_t size = ((instruction >> 30U) & 3U) == 2U ? 8U : 4U;
+                    const int64_t immediate =
+                            sign_extend((instruction >> 15U) & 0x7FU, 7) *
+                            static_cast<int64_t>(size);
+                    const uint32_t mode = (instruction >> 23U) & 3U;
+                    RegisterState effective = state.registers[base_register];
+                    if (mode == 3 && effective.kind != RegisterKind::Unknown) {
+                        effective.value += immediate;
+                        state.registers[base_register] = effective;
+                    }
+                    const int64_t memory_offset = mode == 3 || mode == 1 ? 0 : immediate;
+                    handle_memory_access(owner_type, effective, memory_offset, load, first,
+                                         size, simd, state.registers, state.stack_slots,
+                                         analysis);
+                    handle_memory_access(owner_type, effective,
+                                         memory_offset + static_cast<int64_t>(size), load,
+                                         second, size, simd, state.registers,
+                                         state.stack_slots, analysis);
+                    if (mode == 1 &&
+                        state.registers[base_register].kind != RegisterKind::Unknown) {
+                        state.registers[base_register].value += immediate;
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            if ((instruction & 0xFF000010U) == 0x54000000U ||
-                (instruction & 0x7E000000U) == 0x34000000U ||
-                (instruction & 0x7E000000U) == 0x36000000U) {
-                continue;
-            }
-            if ((instruction & 0x7C000000U) == 0x14000000U &&
-                (instruction & 0xFC000000U) != 0x94000000U) {
-                const int64_t displacement =
-                        sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
-                const uintptr_t target = static_cast<uintptr_t>(
-                        static_cast<int64_t>(pc) + displacement);
-                const auto found = methods_by_pointer_.find(target);
-                if (found != methods_by_pointer_.end()) {
-                    analysis.calls.insert(analysis.calls.end(), found->second.begin(),
-                                          found->second.end());
+                int64_t conditional_displacement = 0;
+                bool conditional = false;
+                if ((instruction & 0xFF000010U) == 0x54000000U ||
+                    (instruction & 0x7E000000U) == 0x34000000U) {
+                    conditional = true;
+                    conditional_displacement =
+                            sign_extend((instruction >> 5U) & 0x7FFFFU, 19) << 2U;
+                } else if ((instruction & 0x7E000000U) == 0x36000000U) {
+                    conditional = true;
+                    conditional_displacement =
+                            sign_extend((instruction >> 5U) & 0x3FFFU, 14) << 2U;
                 }
-                registers.fill({});
-                continue;
-            }
-            if ((instruction & 0xFFFFFC1FU) == 0xD65F0000U) {
-                registers.fill({});
-                continue;
-            }
-            const uint32_t destination = instruction & 31U;
-            if (destination != 31U &&
-                (instruction & 0x1F000000U) != 0x14000000U &&
-                (instruction & 0x1F000000U) != 0x1A000000U) {
-                registers[destination] = {};
+                if (conditional) {
+                    branch_sites.insert(offset);
+                    conditional_branch_sites.insert(offset);
+                    const int64_t target_offset =
+                            static_cast<int64_t>(offset) + conditional_displacement;
+                    if (valid_offset(target_offset)) {
+                        enqueue(static_cast<uint32_t>(target_offset), state);
+                    }
+                    if (valid_offset(static_cast<int64_t>(offset) + 4)) {
+                        enqueue(offset + 4U, state);
+                    }
+                    break;
+                }
+                if ((instruction & 0x7C000000U) == 0x14000000U) {
+                    branch_sites.insert(offset);
+                    const int64_t displacement =
+                            sign_extend(instruction & 0x03FFFFFFU, 26) << 2U;
+                    const uintptr_t target = static_cast<uintptr_t>(
+                            static_cast<int64_t>(pc) + displacement);
+                    const auto found = methods_by_pointer_.find(target);
+                    if (found != methods_by_pointer_.end() && target != pointer) {
+                        analysis.calls.insert(analysis.calls.end(), found->second.begin(),
+                                              found->second.end());
+                    } else {
+                        const int64_t target_offset =
+                                static_cast<int64_t>(offset) + displacement;
+                        if (valid_offset(target_offset)) {
+                            enqueue(static_cast<uint32_t>(target_offset), state);
+                        }
+                    }
+                    break;
+                }
+                if ((instruction & 0xFFFFFC1FU) == 0xD65F0000U) break;
+
+                const uint32_t destination = instruction & 31U;
+                if (destination != 31U &&
+                    (instruction & 0x1F000000U) != 0x14000000U &&
+                    (instruction & 0x1F000000U) != 0x1A000000U) {
+                    state.registers[destination] = {};
+                }
             }
         }
 
@@ -3785,7 +4076,16 @@ private:
         deduplicate(analysis.fields_read);
         deduplicate(analysis.fields_written);
         deduplicate(analysis.virtual_dispatches);
-        analysis.basic_block_count = static_cast<uint32_t>(basic_block_offsets.size());
+        for (const uint32_t site : resolved_indirect_sites) unresolved_sites.erase(site);
+        for (const uint32_t site : resolved_virtual_sites) unresolved_sites.erase(site);
+        analysis.unresolved_indirect_calls = static_cast<uint32_t>(unresolved_sites.size());
+        analysis.instruction_offsets.assign(visited_instructions.begin(),
+                                            visited_instructions.end());
+        analysis.instruction_count = static_cast<uint32_t>(analysis.instruction_offsets.size());
+        analysis.basic_block_count = static_cast<uint32_t>(incoming.size());
+        analysis.branch_count = static_cast<uint32_t>(branch_sites.size());
+        analysis.conditional_branch_count =
+                static_cast<uint32_t>(conditional_branch_sites.size());
         analysis.calls.erase(
                 std::remove(analysis.calls.begin(), analysis.calls.end(), method_index),
                 analysis.calls.end());
@@ -5795,19 +6095,17 @@ private:
     }
 
     std::string arm64_code_fingerprint(uint32_t method_index) const {
-        if (method_index >= method_pointers_.size()) return {};
+        if (method_index >= method_pointers_.size() ||
+            method_index >= method_analysis_.size()) return {};
         const uintptr_t pointer = method_pointers_[method_index];
         if (!pointer) return {};
-        const auto next = std::upper_bound(sorted_method_pointers_.begin(),
-                                           sorted_method_pointers_.end(), pointer);
-        uintptr_t end = next == sorted_method_pointers_.end()
-                        ? pointer + sizeof(uint32_t) : *next;
-        end = std::min(end, pointer + kMaxMethodScan);
-        end = std::min(end, base_ + profile_.text_end_rva);
-        if (end <= pointer || !address_valid(pointer, end - pointer)) return {};
+        const std::vector<uint32_t> &offsets = method_analysis_[method_index].instruction_offsets;
+        if (offsets.empty()) return {};
         std::vector<uint32_t> normalized;
-        normalized.reserve((end - pointer) / sizeof(uint32_t));
-        for (uintptr_t pc = pointer; pc + 4 <= end; pc += 4) {
+        normalized.reserve(offsets.size());
+        for (const uint32_t offset : offsets) {
+            const uintptr_t pc = pointer + offset;
+            if (!address_valid(pc, sizeof(uint32_t))) return {};
             uint32_t instruction = read_value<uint32_t>(reinterpret_cast<const void *>(pc));
             if ((instruction & 0x7C000000U) == 0x14000000U) {
                 instruction &= 0xFC000000U;
@@ -6258,6 +6556,85 @@ private:
         result.ai_context_size = size;
         result.ai_context_sha256 = std::move(digest);
         LOGI("Generated AI context: %u JSONL records", records);
+        return true;
+    }
+
+    static bool json_identity_string(std::string_view line, std::string_view field,
+                                     std::string &value) {
+        const std::string marker = "\"" + std::string(field) + "\":\"";
+        const size_t start = line.find(marker);
+        if (start == std::string_view::npos) return false;
+        const size_t value_start = start + marker.size();
+        const size_t end = line.find('"', value_start);
+        if (end == std::string_view::npos) return false;
+        value.assign(line.substr(value_start, end - value_start));
+        return true;
+    }
+
+    static bool json_identity_index(std::string_view line, uint32_t &value) {
+        constexpr std::string_view marker = "\"index\":";
+        const size_t start = line.find(marker);
+        if (start == std::string_view::npos) return false;
+        size_t position = start + marker.size();
+        uint64_t parsed = 0;
+        const size_t first = position;
+        while (position < line.size() && line[position] >= '0' && line[position] <= '9') {
+            parsed = parsed * 10U + static_cast<uint64_t>(line[position] - '0');
+            if (parsed > std::numeric_limits<uint32_t>::max()) return false;
+            ++position;
+        }
+        if (position == first) return false;
+        value = static_cast<uint32_t>(parsed);
+        return true;
+    }
+
+    bool write_ai_context_index(const std::string &context_path,
+                                const std::string &temporary_path,
+                                DumpResult &result) {
+        std::ifstream context(context_path, std::ios::binary);
+        if (!context) return false;
+        HashingFileBuffer buffer;
+        if (!buffer.open(temporary_path)) return false;
+        std::ostream output(&buffer);
+        output << "schema,kind,index,structural_fingerprint,offset,length\n";
+        std::string line;
+        uint64_t offset = 0;
+        uint32_t records = 0;
+        while (std::getline(context, line)) {
+            std::string kind;
+            std::string fingerprint;
+            uint32_t index = 0;
+            if (!json_identity_string(line, "kind", kind) ||
+                !json_identity_string(line, "structural_fingerprint", fingerprint) ||
+                !json_identity_index(line, index) ||
+                fingerprint.size() != 28 || !fingerprint.starts_with("so2:")) {
+                LOGE("Cannot index AI context record %u", records + 1);
+                return false;
+            }
+            const uint64_t length = static_cast<uint64_t>(line.size()) + 1U;
+            output << "so2.ai-context-index.v1," << csv_escape(kind) << ',' << index << ','
+                   << csv_escape(fingerprint) << ',' << offset << ',' << length << '\n';
+            if (offset > std::numeric_limits<uint64_t>::max() - length) return false;
+            offset += length;
+            ++records;
+        }
+        if (!context.eof() || records != result.ai_context_records ||
+            offset != result.ai_context_size) {
+            LOGE("AI context index mismatch: records=%u/%u size=%llu/%llu", records,
+                 result.ai_context_records, static_cast<unsigned long long>(offset),
+                 static_cast<unsigned long long>(result.ai_context_size));
+            return false;
+        }
+        output.flush();
+        const bool stream_ok = output.good();
+        std::string digest;
+        uint64_t size = 0;
+        const bool closed = buffer.close(digest, size);
+        if (!stream_ok || !closed || size == 0) return false;
+        result.ai_context_index_records = records;
+        result.ai_context_index_size = size;
+        result.ai_context_index_sha256 = std::move(digest);
+        LOGI("Generated AI context byte index: %u records", records);
         return true;
     }
 
@@ -7314,6 +7691,9 @@ bool generate_dump_cs(const void *libunity_base,
     const std::string ida_import_path = files_dir + "ida-import.py";
     const std::string ghidra_import_path = files_dir + "ghidra-import.py";
     const std::string ai_context_path = files_dir + "ai-context.jsonl";
+    const std::string ai_context_index_path = files_dir + "ai-context-index.csv";
+    const std::string so2_query_path = files_dir + "so2-query.py";
+    const std::string so2_ctl_path = files_dir + "so2ctl.py";
     const std::string ai_overrides_status_path = files_dir + "ai-overrides-status.csv";
     const std::string ai_overrides_example_path = files_dir + "ai-overrides.example.csv";
     LOGI("Generating canonical, semantic, graph, AI, and disassembler outputs");
@@ -7322,6 +7702,7 @@ bool generate_dump_cs(const void *libunity_base,
     return generator.generate(path, readable_path, aliases_path, xrefs_path,
                               version_diff_path, event_di_graph_path, native_symbols_path,
                               ida_import_path, ghidra_import_path, ai_context_path,
+                              ai_context_index_path, so2_query_path, so2_ctl_path,
                               ai_overrides_status_path, ai_overrides_example_path, result);
 }
 

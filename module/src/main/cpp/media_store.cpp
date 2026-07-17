@@ -7,6 +7,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -43,8 +44,12 @@ constexpr Artifact kArtifacts[] = {
         {"ida-import.py", "text/x-python"},
         {"ghidra-import.py", "text/x-python"},
         {"ai-context.jsonl", "application/x-ndjson"},
+        {"ai-context-index.csv", "text/csv"},
+        {"so2-query.py", "text/x-python"},
+        {"so2ctl.py", "text/x-python"},
         {"ai-overrides-status.csv", "text/csv"},
         {"ai-overrides.example.csv", "text/csv"},
+        {"unsupported-build.json", "application/json"},
         {"so2-dump-error.txt", "text/plain"},
         {"so2-dump-info.txt", "text/plain"},
 };
@@ -122,6 +127,92 @@ public:
         env_->DeleteLocalRef(collection_text);
         env_->DeleteLocalRef(uri);
         return !exception("Uri.parse") && collection_;
+    }
+
+    bool app_version(std::string &version_name, int64_t &version_code) {
+        version_name.clear();
+        version_code = 0;
+        if (!application_) return false;
+
+        jclass context = env_->FindClass("android/content/Context");
+        const jmethodID get_package_manager = context
+                                              ? env_->GetMethodID(
+                                                        context, "getPackageManager",
+                                                        "()Landroid/content/pm/PackageManager;")
+                                              : nullptr;
+        const jmethodID get_package_name = context
+                                           ? env_->GetMethodID(
+                                                     context, "getPackageName",
+                                                     "()Ljava/lang/String;")
+                                           : nullptr;
+        if (context) env_->DeleteLocalRef(context);
+        if (exception("Context package methods") || !get_package_manager ||
+            !get_package_name) {
+            return false;
+        }
+        jobject manager = env_->CallObjectMethod(application_, get_package_manager);
+        jstring package_name = static_cast<jstring>(
+                env_->CallObjectMethod(application_, get_package_name));
+        if (exception("Context package values") || !manager || !package_name) {
+            if (manager) env_->DeleteLocalRef(manager);
+            if (package_name) env_->DeleteLocalRef(package_name);
+            return false;
+        }
+
+        jclass manager_class = env_->FindClass("android/content/pm/PackageManager");
+        const jmethodID get_package_info = manager_class
+                                           ? env_->GetMethodID(
+                                                     manager_class, "getPackageInfo",
+                                                     "(Ljava/lang/String;I)"
+                                                     "Landroid/content/pm/PackageInfo;")
+                                           : nullptr;
+        if (manager_class) env_->DeleteLocalRef(manager_class);
+        jobject package_info = get_package_info
+                               ? env_->CallObjectMethod(
+                                         manager, get_package_info, package_name, 0)
+                               : nullptr;
+        env_->DeleteLocalRef(manager);
+        env_->DeleteLocalRef(package_name);
+        if (exception("PackageManager.getPackageInfo") || !package_info) return false;
+
+        jclass info_class = env_->GetObjectClass(package_info);
+        const jfieldID name_field = info_class
+                                    ? env_->GetFieldID(
+                                              info_class, "versionName", "Ljava/lang/String;")
+                                    : nullptr;
+        const jmethodID get_long_version = info_class
+                                           ? env_->GetMethodID(
+                                                     info_class, "getLongVersionCode", "()J")
+                                           : nullptr;
+        if (exception("PackageInfo version members") || !name_field ||
+            !get_long_version) {
+            if (info_class) env_->DeleteLocalRef(info_class);
+            env_->DeleteLocalRef(package_info);
+            return false;
+        }
+        jstring version = static_cast<jstring>(
+                env_->GetObjectField(package_info, name_field));
+        const jlong code = env_->CallLongMethod(package_info, get_long_version);
+        if (exception("PackageInfo version values") || !version || code < 0) {
+            if (version) env_->DeleteLocalRef(version);
+            env_->DeleteLocalRef(info_class);
+            env_->DeleteLocalRef(package_info);
+            return false;
+        }
+        const char *characters = env_->GetStringUTFChars(version, nullptr);
+        if (exception("PackageInfo versionName UTF") || !characters) {
+            env_->DeleteLocalRef(version);
+            env_->DeleteLocalRef(info_class);
+            env_->DeleteLocalRef(package_info);
+            return false;
+        }
+        version_name.assign(characters);
+        version_code = static_cast<int64_t>(code);
+        env_->ReleaseStringUTFChars(version, characters);
+        env_->DeleteLocalRef(version);
+        env_->DeleteLocalRef(info_class);
+        env_->DeleteLocalRef(package_info);
+        return !exception("PackageInfo version cleanup");
     }
 
     bool read(std::string_view name, std::string &data, bool &found) {
@@ -624,6 +715,21 @@ bool media_store_read_ai_overrides(JavaVM *vm, std::string &data) {
     return true;
 }
 
+bool media_store_replace_ai_overrides(JavaVM *vm, std::string_view data) {
+    if (data.size() > kMaximumOverrideSize) return false;
+    AttachedEnvironment attached(vm);
+    MediaStoreBridge bridge(attached.get());
+    return bridge.initialize() &&
+           bridge.replace_text_file("ai-overrides.csv", data, "text/csv");
+}
+
+bool media_store_app_version(JavaVM *vm, std::string &version_name,
+                             int64_t &version_code) {
+    AttachedEnvironment attached(vm);
+    MediaStoreBridge bridge(attached.get());
+    return bridge.initialize() && bridge.app_version(version_name, version_code);
+}
+
 bool media_store_export_outputs(JavaVM *vm, const char *game_data_dir,
                                 bool dump_success) {
     if (!vm || !game_data_dir) return false;
@@ -639,10 +745,11 @@ bool media_store_export_outputs(JavaVM *vm, const char *game_data_dir,
         return false;
     }
     for (const Artifact &artifact : kArtifacts) {
-        const bool artifact_force = force &&
-                                    (dump_success ||
-                                     std::string_view(artifact.name) ==
-                                             "so2-dump-error.txt");
+        const std::string_view artifact_name(artifact.name);
+        const bool diagnostic_artifact = artifact_name == "so2-dump-error.txt" ||
+                                         artifact_name == "unsupported-build.json";
+        const bool artifact_force = (force && (dump_success || diagnostic_artifact)) ||
+                                    (dump_success && diagnostic_artifact);
         if (!bridge.sync_file(artifact.name, files_dir + artifact.name,
                               artifact.mime_type, artifact_force)) {
             LOGE("MediaStore export failed for %s", artifact.name);
@@ -658,7 +765,8 @@ bool media_store_export_outputs(JavaVM *vm, const char *game_data_dir,
            << "path=/storage/emulated/0/Download/so2dumper\n"
            << "dump_complete=" << (dump_success ? "true" : "false") << "\n"
            << "export_complete=true\n"
-           << "pid=" << getpid() << "\n";
+           << "pid=" << getpid() << "\n"
+           << "exported_at_epoch=" << static_cast<long long>(std::time(nullptr)) << "\n";
     if (!bridge.replace_text_file("export-status.txt", status.str(), "text/plain")) {
         return false;
     }

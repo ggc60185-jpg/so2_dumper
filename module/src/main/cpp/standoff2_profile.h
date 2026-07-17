@@ -91,7 +91,7 @@ inline constexpr VersionProfile kSupportedProfiles[] = {
                 23788108,
                 "4d7051dae8ef04b372473294983bc5d5e36b0f1d42d86bfd4b244ac5effb5e78",
                 41732992,
-                "f67366341b110ea3e0051eb38d8e6c96b4592576eabbdaa357950dc281e6b1c8",
+                "024ec7d2e9e1f88b6531b671b30d8c29665dfac4589c7bcd0f9f9cbd940a3af4",
                 {94631, 32644, 194219, 119744, 40662, 653, 29489, 4510, 2447,
                  32644, 338, 107506},
         },

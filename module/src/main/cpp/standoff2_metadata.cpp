@@ -14,11 +14,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <fcntl.h>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
@@ -29,7 +31,7 @@ namespace {
 constexpr uint32_t kMetadataMagic = 0xFAB11BAF;
 constexpr size_t kSectionCount = 31;
 constexpr size_t kHeaderSize = 8 + kSectionCount * 12;
-constexpr char kModuleVersion[] = "v1.7.0";
+constexpr char kModuleVersion[] = "v1.8.0";
 constexpr uint64_t kMaxPreviousAliasMapSize = 64ULL * 1024ULL * 1024ULL;
 #if defined(SO2_DUMPER_HOST_TEST)
 constexpr uint32_t kRuntimeReadyAttempts = 2;
@@ -64,8 +66,12 @@ struct OutputPaths {
               ida_import(files_dir + "ida-import.py"),
               ghidra_import(files_dir + "ghidra-import.py"),
               ai_context(files_dir + "ai-context.jsonl"),
+              ai_context_index(files_dir + "ai-context-index.csv"),
+              so2_query(files_dir + "so2-query.py"),
+              so2_ctl(files_dir + "so2ctl.py"),
               ai_overrides_status(files_dir + "ai-overrides-status.csv"),
               ai_overrides_example(files_dir + "ai-overrides.example.csv"),
+              unsupported_build(files_dir + "unsupported-build.json"),
               info(files_dir + "so2-dump-info.txt"),
               error(files_dir + "so2-dump-error.txt"),
               force(files_dir + "so2-force-redump"),
@@ -84,8 +90,12 @@ struct OutputPaths {
     std::string ida_import;
     std::string ghidra_import;
     std::string ai_context;
+    std::string ai_context_index;
+    std::string so2_query;
+    std::string so2_ctl;
     std::string ai_overrides_status;
     std::string ai_overrides_example;
+    std::string unsupported_build;
     std::string info;
     std::string error;
     std::string force;
@@ -120,8 +130,12 @@ void cleanup_temporary_outputs(const OutputPaths &paths) {
     remove_file(paths.ida_import + ".tmp");
     remove_file(paths.ghidra_import + ".tmp");
     remove_file(paths.ai_context + ".tmp");
+    remove_file(paths.ai_context_index + ".tmp");
+    remove_file(paths.so2_query + ".tmp");
+    remove_file(paths.so2_ctl + ".tmp");
     remove_file(paths.ai_overrides_status + ".tmp");
     remove_file(paths.ai_overrides_example + ".tmp");
+    remove_file(paths.unsupported_build + ".tmp");
     remove_file(paths.info + ".tmp");
     remove_file(paths.error + ".tmp");
     remove_file(paths.export_ready + ".tmp");
@@ -140,8 +154,12 @@ void cleanup_all_outputs(const OutputPaths &paths) {
     remove_file(paths.ida_import);
     remove_file(paths.ghidra_import);
     remove_file(paths.ai_context);
+    remove_file(paths.ai_context_index);
+    remove_file(paths.so2_query);
+    remove_file(paths.so2_ctl);
     remove_file(paths.ai_overrides_status);
     remove_file(paths.ai_overrides_example);
+    remove_file(paths.unsupported_build);
     remove_file(paths.info);
     remove_file(paths.export_ready);
 }
@@ -177,7 +195,8 @@ bool write_export_marker(const OutputPaths &paths, const char *reason) {
 bool fail_with_report(const OutputPaths &paths,
                       const char *code,
                       const std::string &message,
-                      bool preserve_verified_outputs) {
+                      bool preserve_verified_outputs,
+                      const std::string *unsupported_diagnostics = nullptr) {
     if (preserve_verified_outputs) {
         cleanup_temporary_outputs(paths);
     } else {
@@ -192,6 +211,13 @@ bool fail_with_report(const OutputPaths &paths,
            << "complete=false\n";
     if (!write_atomic(paths.error, report.str())) {
         LOGE("Failed writing %s", paths.error.c_str());
+    }
+    if (unsupported_diagnostics) {
+        if (!write_atomic(paths.unsupported_build, *unsupported_diagnostics)) {
+            LOGE("Failed writing %s", paths.unsupported_build.c_str());
+        }
+    } else {
+        remove_file(paths.unsupported_build);
     }
     if (!write_export_marker(paths, "failure")) {
         LOGE("Failed writing MediaStore export marker %s", paths.export_ready.c_str());
@@ -357,6 +383,13 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path,
         !value_is(values, "ai_context", paths.ai_context) ||
         !number_at_least(values, "ai_context_records", 1) ||
         !number_at_least(values, "ai_context_size", 1) ||
+        !value_is(values, "ai_context_index", paths.ai_context_index) ||
+        !number_at_least(values, "ai_context_index_records", 1) ||
+        !number_at_least(values, "ai_context_index_size", 1) ||
+        !value_is(values, "so2_query", paths.so2_query) ||
+        !number_at_least(values, "so2_query_size", 1) ||
+        !value_is(values, "so2_ctl", paths.so2_ctl) ||
+        !number_at_least(values, "so2_ctl_size", 1) ||
         !value_is(values, "ai_overrides_status", paths.ai_overrides_status) ||
         !number_at_least(values, "ai_overrides_status_size", 1) ||
         !value_is(values, "ai_overrides_example", paths.ai_overrides_example) ||
@@ -401,6 +434,12 @@ bool cached_outputs_valid(const OutputPaths &paths, const char *libunity_path,
                                  paths.ghidra_import) &&
            recorded_hash_matches(values, "ai_context_size", "ai_context_sha256",
                                  paths.ai_context) &&
+           recorded_hash_matches(values, "ai_context_index_size",
+                                 "ai_context_index_sha256", paths.ai_context_index) &&
+           recorded_hash_matches(values, "so2_query_size", "so2_query_sha256",
+                                 paths.so2_query) &&
+           recorded_hash_matches(values, "so2_ctl_size", "so2_ctl_sha256",
+                                 paths.so2_ctl) &&
            recorded_hash_matches(values, "ai_overrides_status_size",
                                  "ai_overrides_status_sha256", paths.ai_overrides_status) &&
            recorded_hash_matches(values, "ai_overrides_example_size",
@@ -423,6 +462,267 @@ uint64_t read_u64(const uint8_t *data, size_t offset) {
     uint64_t value;
     std::memcpy(&value, data + offset, sizeof(value));
     return value;
+}
+
+struct ElfLoadSegment {
+    uint64_t file_offset = 0;
+    uint64_t virtual_address = 0;
+    uint64_t file_size = 0;
+    uint64_t memory_size = 0;
+    uint32_t flags = 0;
+};
+
+class ReadOnlyMapping {
+public:
+    explicit ReadOnlyMapping(const char *path) {
+        descriptor_ = open(path, O_RDONLY | O_CLOEXEC);
+        struct stat status{};
+        if (descriptor_ < 0 || fstat(descriptor_, &status) != 0 ||
+            status.st_size <= 0 ||
+            static_cast<uint64_t>(status.st_size) >
+                    static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return;
+        }
+        size_ = static_cast<size_t>(status.st_size);
+        void *mapping = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, descriptor_, 0);
+        if (mapping == MAP_FAILED) {
+            size_ = 0;
+            return;
+        }
+        data_ = static_cast<const uint8_t *>(mapping);
+    }
+
+    ~ReadOnlyMapping() {
+        if (data_) munmap(const_cast<uint8_t *>(data_), size_);
+        if (descriptor_ >= 0) close(descriptor_);
+    }
+
+    ReadOnlyMapping(const ReadOnlyMapping &) = delete;
+    ReadOnlyMapping &operator=(const ReadOnlyMapping &) = delete;
+
+    const uint8_t *data() const { return data_; }
+    size_t size() const { return size_; }
+    bool valid() const { return data_ != nullptr; }
+
+private:
+    int descriptor_ = -1;
+    const uint8_t *data_ = nullptr;
+    size_t size_ = 0;
+};
+
+bool range_within(uint64_t offset, uint64_t length, size_t size) {
+    return offset <= size && length <= static_cast<uint64_t>(size) - offset;
+}
+
+std::string json_escape(std::string_view value) {
+    std::ostringstream output;
+    output << '"';
+    for (const unsigned char character : value) {
+        switch (character) {
+            case '"': output << "\\\""; break;
+            case '\\': output << "\\\\"; break;
+            case '\b': output << "\\b"; break;
+            case '\f': output << "\\f"; break;
+            case '\n': output << "\\n"; break;
+            case '\r': output << "\\r"; break;
+            case '\t': output << "\\t"; break;
+            default:
+                if (character < 0x20) {
+                    output << "\\u00" << std::hex << std::setw(2) << std::setfill('0')
+                           << static_cast<unsigned int>(character) << std::dec;
+                } else {
+                    output << static_cast<char>(character);
+                }
+        }
+    }
+    output << '"';
+    return output.str();
+}
+
+std::string hexadecimal(uint64_t value) {
+    std::ostringstream output;
+    output << "0x" << std::hex << std::uppercase << value;
+    return output.str();
+}
+
+std::string segment_flags(uint32_t flags) {
+    std::string result;
+    result += (flags & 4U) != 0 ? 'R' : '-';
+    result += (flags & 2U) != 0 ? 'W' : '-';
+    result += (flags & 1U) != 0 ? 'X' : '-';
+    return result;
+}
+
+bool parse_elf_layout(const ReadOnlyMapping &mapping,
+                      std::vector<ElfLoadSegment> &segments,
+                      std::string &build_id) {
+    segments.clear();
+    build_id.clear();
+    const uint8_t *data = mapping.data();
+    const size_t size = mapping.size();
+    if (!data || size < 64 || data[0] != 0x7F || data[1] != 'E' ||
+        data[2] != 'L' || data[3] != 'F' || data[4] != 2 || data[5] != 1) {
+        return false;
+    }
+    const uint64_t program_offset = read_u64(data, 32);
+    const uint16_t entry_size = read_u16(data, 54);
+    const uint16_t entry_count = read_u16(data, 56);
+    if (entry_size < 56 || entry_count == 0 || entry_count > 4096 ||
+        !range_within(program_offset,
+                      static_cast<uint64_t>(entry_size) * entry_count, size)) {
+        return false;
+    }
+
+    std::vector<ElfLoadSegment> notes;
+    for (uint16_t index = 0; index < entry_count; ++index) {
+        const uint64_t offset = program_offset + static_cast<uint64_t>(index) * entry_size;
+        const uint32_t type = read_u32(data, static_cast<size_t>(offset));
+        ElfLoadSegment segment{};
+        segment.flags = read_u32(data, static_cast<size_t>(offset + 4));
+        segment.file_offset = read_u64(data, static_cast<size_t>(offset + 8));
+        segment.virtual_address = read_u64(data, static_cast<size_t>(offset + 16));
+        segment.file_size = read_u64(data, static_cast<size_t>(offset + 32));
+        segment.memory_size = read_u64(data, static_cast<size_t>(offset + 40));
+        if (!range_within(segment.file_offset, segment.file_size, size)) continue;
+        if (type == 1) segments.push_back(segment);
+        if (type == 4) notes.push_back(segment);
+    }
+    if (segments.empty()) return false;
+
+    for (const ElfLoadSegment &note : notes) {
+        uint64_t cursor = note.file_offset;
+        const uint64_t end = note.file_offset + note.file_size;
+        while (cursor <= end && end - cursor >= 12) {
+            const uint32_t name_size = read_u32(data, static_cast<size_t>(cursor));
+            const uint32_t description_size = read_u32(data, static_cast<size_t>(cursor + 4));
+            const uint32_t type = read_u32(data, static_cast<size_t>(cursor + 8));
+            const uint64_t name_offset = cursor + 12;
+            const uint64_t description_offset = name_offset +
+                                                ((static_cast<uint64_t>(name_size) + 3U) & ~3ULL);
+            const uint64_t next = description_offset +
+                                  ((static_cast<uint64_t>(description_size) + 3U) & ~3ULL);
+            if (next > end || description_offset > next) break;
+            if (type == 3 && name_size >= 3 && description_size > 0 &&
+                std::memcmp(data + name_offset, "GNU", 3) == 0) {
+                std::ostringstream digest;
+                digest << std::hex << std::setfill('0');
+                for (uint32_t byte = 0; byte < description_size; ++byte) {
+                    digest << std::setw(2) <<
+                              static_cast<unsigned int>(data[description_offset + byte]);
+                }
+                build_id = digest.str();
+                break;
+            }
+            cursor = next;
+        }
+        if (!build_id.empty()) break;
+    }
+    return true;
+}
+
+struct CountProbe {
+    const char *name;
+    uint32_t value;
+    std::vector<std::pair<uint64_t, uint64_t>> hits;
+};
+
+std::string build_unsupported_diagnostics(const char *libunity_path,
+                                          uint64_t libunity_size,
+                                          const std::string &libunity_sha256,
+                                          const std::string &app_version_name,
+                                          const std::string &app_version_code) {
+    ReadOnlyMapping mapping(libunity_path);
+    std::vector<ElfLoadSegment> segments;
+    std::string build_id;
+    const bool valid_elf = mapping.valid() && parse_elf_layout(mapping, segments, build_id);
+
+    std::array<CountProbe, 5> probes = {{
+            {"runtime_types", kActiveProfile.counts.runtime_types, {}},
+            {"type_definitions", kActiveProfile.counts.type_definitions, {}},
+            {"methods", kActiveProfile.counts.methods, {}},
+            {"fields", kActiveProfile.counts.fields, {}},
+            {"codegen_modules", kActiveProfile.counts.codegen_modules, {}},
+    }};
+    if (valid_elf) {
+        std::vector<size_t> scan_order;
+        scan_order.reserve(segments.size());
+        for (size_t index = 0; index < segments.size(); ++index) {
+            if ((segments[index].flags & 2U) != 0) scan_order.push_back(index);
+        }
+        for (size_t index = 0; index < segments.size(); ++index) {
+            if ((segments[index].flags & 2U) == 0) scan_order.push_back(index);
+        }
+        for (const size_t segment_index : scan_order) {
+            const ElfLoadSegment &segment = segments[segment_index];
+            const uint64_t end = segment.file_offset + segment.file_size;
+            uint64_t offset = (segment.file_offset + 3U) & ~3ULL;
+            for (; offset <= end && end - offset >= sizeof(uint32_t); offset += 4) {
+                const uint32_t value = read_u32(mapping.data(), static_cast<size_t>(offset));
+                for (CountProbe &probe : probes) {
+                    if (value == probe.value && probe.hits.size() < 16) {
+                        probe.hits.emplace_back(
+                                offset, segment.virtual_address + offset - segment.file_offset);
+                    }
+                }
+            }
+        }
+    }
+
+    std::ostringstream output;
+    output << "{\n"
+           << "  \"schema\":\"so2.unsupported-build.v1\",\n"
+           << "  \"project\":\"so2_dumper\",\n"
+           << "  \"module_version\":" << json_escape(kModuleVersion) << ",\n"
+           << "  \"package\":\"com.axlebolt.standoff2\",\n"
+           << "  \"app_version_name\":" << json_escape(app_version_name) << ",\n"
+           << "  \"app_version_code\":" << json_escape(app_version_code) << ",\n"
+           << "  \"libunity\":{\"path\":" << json_escape(libunity_path)
+           << ",\"size\":" << libunity_size << ",\"sha256\":"
+           << json_escape(libunity_sha256) << "},\n"
+           << "  \"elf\":{\"valid\":" << (valid_elf ? "true" : "false")
+           << ",\"build_id\":" << json_escape(build_id) << ",\"load_segments\":[";
+    for (size_t index = 0; index < segments.size(); ++index) {
+        const ElfLoadSegment &segment = segments[index];
+        if (index != 0) output << ',';
+        output << "{\"file_offset\":" << json_escape(hexadecimal(segment.file_offset))
+               << ",\"vaddr\":" << json_escape(hexadecimal(segment.virtual_address))
+               << ",\"file_size\":" << segment.file_size
+               << ",\"memory_size\":" << segment.memory_size
+               << ",\"flags\":" << json_escape(segment_flags(segment.flags)) << '}';
+    }
+    output << "]},\n  \"expected_profiles\":[";
+    for (size_t index = 0; index < std::size(kSupportedProfiles); ++index) {
+        const VersionProfile &profile = kSupportedProfiles[index];
+        if (index != 0) output << ',';
+        output << "{\"id\":" << json_escape(profile.id)
+               << ",\"game_version_name\":" << json_escape(profile.game_version_name)
+               << ",\"game_version_code\":" << json_escape(profile.game_version_code)
+               << ",\"libunity_size\":" << profile.libunity_size
+               << ",\"libunity_sha256\":" << json_escape(profile.libunity_sha256)
+               << ",\"size_matches\":"
+               << (libunity_size == profile.libunity_size ? "true" : "false")
+               << ",\"sha256_matches\":"
+               << (libunity_sha256 == profile.libunity_sha256 ? "true" : "false")
+               << ",\"code_registration_rva\":"
+               << json_escape(hexadecimal(profile.code_registration_offset))
+               << ",\"metadata_registration_rva\":"
+               << json_escape(hexadecimal(profile.metadata_registration_offset)) << '}';
+    }
+    output << "],\n  \"registration_count_hits\":[";
+    for (size_t index = 0; index < probes.size(); ++index) {
+        if (index != 0) output << ',';
+        const CountProbe &probe = probes[index];
+        output << "{\"name\":" << json_escape(probe.name)
+               << ",\"value\":" << probe.value << ",\"hits\":[";
+        for (size_t hit = 0; hit < probe.hits.size(); ++hit) {
+            if (hit != 0) output << ',';
+            output << "{\"file_offset\":" << json_escape(hexadecimal(probe.hits[hit].first))
+                   << ",\"rva\":" << json_escape(hexadecimal(probe.hits[hit].second)) << '}';
+        }
+        output << "]}";
+    }
+    output << "]\n}\n";
+    return output.str();
 }
 
 void write_u16(uint8_t *data, size_t offset, uint16_t value) {
@@ -646,7 +946,9 @@ bool rebuild(const uint8_t *libunity_base, const VersionProfile &profile,
 bool dump_protected_metadata(const void *libunity_base,
                              const char *libunity_path,
                              const char *game_data_dir,
-                             const std::string &ai_overrides) {
+                             const std::string &ai_overrides,
+                             const std::string &app_version_name,
+                             const std::string &app_version_code) {
     if (!libunity_base || !libunity_path || !game_data_dir) {
         return false;
     }
@@ -670,6 +972,7 @@ bool dump_protected_metadata(const void *libunity_base,
         LOGI("Force-redump marker detected; bypassing output cache");
     } else if (cache_valid) {
         remove_file(paths.error);
+        remove_file(paths.unsupported_build);
         LOGI("Verified output cache hit; skipping libunity hashing and dump generation");
         return true;
     }
@@ -717,7 +1020,11 @@ bool dump_protected_metadata(const void *libunity_base,
         std::ostringstream message;
         message << "Unsupported libunity fingerprint: size=" << libunity_size
                 << " sha256=" << libunity_digest;
-        return fail("unsupported_libunity", message.str());
+        const std::string diagnostics = build_unsupported_diagnostics(
+                libunity_path, libunity_size, libunity_digest,
+                app_version_name, app_version_code);
+        return fail_with_report(paths, "unsupported_libunity", message.str(),
+                                preserve_verified_outputs, &diagnostics);
     }
     const VersionProfile &profile = *selected_profile;
     LOGI("Verified Standoff 2 %s profile %s", profile.game_version_name, profile.id);
@@ -784,6 +1091,10 @@ bool dump_protected_metadata(const void *libunity_base,
         result.ida_import_sha256.empty() || result.ghidra_import_size == 0 ||
         result.ghidra_import_sha256.empty() || result.ai_context_records == 0 ||
         result.ai_context_size == 0 || result.ai_context_sha256.empty() ||
+        result.ai_context_index_records != result.ai_context_records ||
+        result.ai_context_index_size == 0 || result.ai_context_index_sha256.empty() ||
+        result.so2_query_size == 0 || result.so2_query_sha256.empty() ||
+        result.so2_ctl_size == 0 || result.so2_ctl_sha256.empty() ||
         result.ai_overrides_status_size == 0 ||
         result.ai_overrides_status_sha256.empty() ||
         result.ai_overrides_example_size == 0 ||
@@ -800,7 +1111,11 @@ bool dump_protected_metadata(const void *libunity_base,
                 << result.event_di_graph_sha256 << " native=" << result.native_symbols << '/'
                 << result.native_symbols_size << '/' << result.native_symbols_sha256
                 << " ai=" << result.ai_context_records << '/' << result.ai_context_size << '/'
-                << result.ai_context_sha256;
+                << result.ai_context_sha256 << " ai_index="
+                << result.ai_context_index_records << '/' << result.ai_context_index_size << '/'
+                << result.ai_context_index_sha256 << " tools=" << result.so2_query_size << '/'
+                << result.so2_query_sha256 << ',' << result.so2_ctl_size << '/'
+                << result.so2_ctl_sha256;
         LOGE("%s", message.str().c_str());
         return fail("output_fingerprint_mismatch", message.str());
     }
@@ -813,6 +1128,8 @@ bool dump_protected_metadata(const void *libunity_base,
          << "package=" << profile.package_name << "\n"
          << "game_version_name=" << profile.game_version_name << "\n"
          << "game_version_code=" << profile.game_version_code << "\n"
+         << "installed_game_version_name=" << app_version_name << "\n"
+         << "installed_game_version_code=" << app_version_code << "\n"
          << "abi=arm64-v8a\n"
          << "unity=" << profile.unity_version << "\n"
          << "metadata_version=" << profile.metadata_version << "\n"
@@ -865,6 +1182,16 @@ bool dump_protected_metadata(const void *libunity_base,
          << "ai_context_records=" << result.ai_context_records << "\n"
          << "ai_context_size=" << result.ai_context_size << "\n"
          << "ai_context_sha256=" << result.ai_context_sha256 << "\n"
+         << "ai_context_index=" << paths.ai_context_index << "\n"
+         << "ai_context_index_records=" << result.ai_context_index_records << "\n"
+         << "ai_context_index_size=" << result.ai_context_index_size << "\n"
+         << "ai_context_index_sha256=" << result.ai_context_index_sha256 << "\n"
+         << "so2_query=" << paths.so2_query << "\n"
+         << "so2_query_size=" << result.so2_query_size << "\n"
+         << "so2_query_sha256=" << result.so2_query_sha256 << "\n"
+         << "so2_ctl=" << paths.so2_ctl << "\n"
+         << "so2_ctl_size=" << result.so2_ctl_size << "\n"
+         << "so2_ctl_sha256=" << result.so2_ctl_sha256 << "\n"
          << "ai_overrides_input_size=" << ai_overrides_size << "\n"
          << "ai_overrides_input_sha256=" << ai_overrides_digest << "\n"
          << "ai_overrides_total=" << result.ai_overrides_total << "\n"
@@ -883,7 +1210,8 @@ bool dump_protected_metadata(const void *libunity_base,
          << "structural_aliases=" << result.aliases << "\n"
          << "obfuscation_pattern=15-uppercase-A-through-H-with-compiler-wrappers\n"
          << "alias_confidence=exact,inherited,semantic,structural,guess\n"
-         << "semantic_analysis=attributes,arm64-direct-indirect-and-literal-calls,"
+         << "semantic_analysis=attributes,arm64-reachable-cfg-dataflow,"
+            "direct-indirect-and-literal-calls,"
             "virtual-dispatch,delegate-stores,string-xrefs,field-access,interprocedural,"
             "event-di,cfg-shape,generic-sharing\n"
          << "confidence_score=0-100-with-evidence\n"
@@ -908,6 +1236,7 @@ bool dump_protected_metadata(const void *libunity_base,
         LOGW("Cannot consume successful force-redump marker %s", paths.force.c_str());
     }
     remove_file(paths.error);
+    remove_file(paths.unsupported_build);
     if (!write_export_marker(paths, "generated")) {
         LOGE("Failed writing MediaStore export marker %s", paths.export_ready.c_str());
         return fail("export_marker_write_failed", "Failed scheduling Download export");

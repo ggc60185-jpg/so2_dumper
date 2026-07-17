@@ -14,7 +14,9 @@ namespace standoff2 {
 bool dump_protected_metadata(const void *libunity_base,
                              const char *libunity_path,
                              const char *game_data_dir,
-                             const std::string &ai_overrides = {});
+                             const std::string &ai_overrides = {},
+                             const std::string &app_version_name = {},
+                             const std::string &app_version_code = {});
 
 } // namespace standoff2
 
